@@ -1,0 +1,10 @@
+[Unit]
+Description=Watch Antigravity's install directory for updates
+
+[Path]
+PathChanged=%h/.local/share/antigravity
+PathChanged=%h/.local/bin/agy
+Unit=ag-patch.service
+
+[Install]
+WantedBy=default.target

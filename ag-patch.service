@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-apply the Antigravity ineligible-field patch
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ag-patch-run.sh

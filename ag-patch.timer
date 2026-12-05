@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodic fallback re-patch for Antigravity
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=default.target
