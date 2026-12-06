@@ -51,8 +51,9 @@ MACHO_MAGICS = (
     b"\xce\xfa\xed\xfe",  # Mach-O 32-bit, little-endian
     b"\xfe\xed\xfa\xcf",  # Mach-O 64-bit, big-endian
     b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit, little-endian
-    b"\xca\xfe\xba\xbe",  # Mach-O universal/fat, big-endian
-    b"\xbe\xba\xfe\xca",  # Mach-O universal/fat, little-endian
+    b"\xca\xfe\xba\xbe",  # Mach-O universal/fat (FAT_MAGIC) — always
+                          # big-endian on disk, no byte-swapped variant
+    b"\xca\xfe\xba\xbf",  # Mach-O universal/fat, 64-bit (FAT_MAGIC_64)
 )
 
 
@@ -78,25 +79,54 @@ def enclosing_app_bundle(path: str):
     return None
 
 
-def resign_bundle(bundle_path: str) -> None:
-    # Ad-hoc re-sign (no real identity needed) and drop the quarantine
-    # flag. Modifying a signed bundle's contents invalidates its
-    # signature; without this, Gatekeeper reports the app as "damaged".
+def resign_file(path: str) -> None:
+    # Ad-hoc re-sign the modified binary ITSELF, not just the bundle it
+    # lives in. On Apple Silicon the kernel checks a Mach-O's per-page
+    # code-signature hashes on every exec (not just on first launch —
+    # that's Gatekeeper, handled separately by quarantine removal
+    # below), so a patched-but-unsigned binary is killed with "Code
+    # Signature Invalid" before it ever runs. A single `codesign --deep`
+    # pass on the outer bundle doesn't reliably reach this: --deep only
+    # walks recognized nested-bundle structures (.framework, .xpc), not
+    # an arbitrary loose executable sitting in Resources/bin/.
+    #
+    # Entitlements are deliberately NOT carried over: a restricted
+    # entitlement from the vendor's original signing identity (e.g.
+    # allow-jit) would make AMFI kill an ad-hoc-signed binary outright.
+    # The bundle identifier IS worth preserving where one exists, so
+    # try that first and fall back to a plain ad-hoc sign for a binary
+    # that was never signed to begin with (nothing to preserve).
+    def run(preserve_identifier: bool) -> bool:
+        args = ["/usr/bin/codesign", "--force", "--sign", "-"]
+        if preserve_identifier:
+            args.append("--preserve-metadata=identifier")
+        args.append(path)
+        try:
+            r = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return r.returncode == 0
+        except FileNotFoundError:
+            return False
+
+    if run(True):
+        return
+    run(False)
+
+
+def strip_quarantine(bundle_path: str) -> None:
+    # A patched bundle no longer matches its outer seal, so Gatekeeper
+    # would assess it as damaged on first launch unless the quarantine
+    # flag that triggers that assessment is removed first. Recursive,
+    # and fine to call again for every file patched inside the same
+    # bundle — xattr on an already-cleared path is a harmless no-op.
     try:
         subprocess.run(
-            ["codesign", "--force", "--deep", "--sign", "-", bundle_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        subprocess.run(
-            ["xattr", "-dr", "com.apple.quarantine", bundle_path],
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", bundle_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
     except FileNotFoundError:
-        pass  # codesign/xattr not present; nothing more we can do here
+        pass  # xattr not present; nothing more we can do here
 
 
 def patch_one(path: str, do_resign: bool) -> bool:
@@ -120,7 +150,7 @@ def patch_one(path: str, do_resign: bool) -> bool:
         with open(backup, "wb") as fh:
             fh.write(data)
     except OSError as e:
-        print(f"skip (cannot write backup): {path}: {e}", file=sys.stderr)
+        print(f"skip ({_explain_write_error(path, e)}): {path}", file=sys.stderr)
         return False
 
     new_data = data.replace(NEEDLE, REPLACEMENT)
@@ -131,7 +161,7 @@ def patch_one(path: str, do_resign: bool) -> bool:
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except OSError as e:
-        print(f"skip (write failed, file may be running): {path}: {e}", file=sys.stderr)
+        print(f"skip ({_explain_write_error(path, e)}): {path}", file=sys.stderr)
         try:
             os.remove(tmp)
         except OSError:
@@ -141,11 +171,26 @@ def patch_one(path: str, do_resign: bool) -> bool:
     print(f"patched {count} occurrence(s): {path}")
 
     if do_resign and sys.platform == "darwin":
+        resign_file(path)
         bundle = enclosing_app_bundle(path)
         if bundle:
-            resign_bundle(bundle)
+            strip_quarantine(bundle)
 
     return True
+
+
+def _explain_write_error(path: str, e: OSError) -> str:
+    # EPERM inside a .app bundle on macOS is almost always the "App
+    # Management" protection introduced in Ventura: even the file's
+    # owner can't modify anything inside a signed bundle without it,
+    # and the OS reports it as a plain, otherwise-unhelpful EPERM.
+    if sys.platform == "darwin" and e.errno == 1 and enclosing_app_bundle(path):
+        return (
+            "macOS blocked this write (likely needs App Management permission: "
+            "System Settings -> Privacy & Security -> App Management -> enable "
+            "your terminal app, then try again)"
+        )
+    return f"write failed, file may be running: {e}"
 
 
 def walk_root(root: str, do_resign: bool) -> int:

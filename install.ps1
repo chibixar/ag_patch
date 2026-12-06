@@ -4,7 +4,7 @@
 #   pwsh -File install.ps1        (or just: .\install.ps1)
 #
 # Or as a one-liner once this repo is pushed to GitHub:
-#   irm https://raw.githubusercontent.com/<you>/ag_patch/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/chibixar/ag_patch/main/install.ps1 | iex
 #
 # What this does:
 #   1. Installs a small patcher script under %LOCALAPPDATA%\AGPatch.

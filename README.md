@@ -54,6 +54,11 @@ cd ag_patch
 .\install.ps1
 ```
 
+> The one-liners above only work once `https://github.com/chibixar/ag_patch`
+> actually exists as a **public** repo (or a private one with a token
+> embedded in the URL). If you'd rather not publish it, just use the
+> local-clone commands — they do the exact same thing.
+
 ## What each installer does
 
 | Step | Linux | macOS | Windows |
@@ -113,11 +118,49 @@ These remove the background service/scheduled task and the installed
 scripts. They don't revert the patch itself — use the restore step
 above for that.
 
-## Note
+## macOS-specific notes
 
-- **This evades a restriction this small company puts in place on purpose.**
-  Use an account you
+- **Grant "App Management" permission first.** Since macOS Ventura,
+  modifying anything inside a signed `.app` — even one you own, even
+  as yourself — requires explicit permission: **System Settings →
+  Privacy & Security → App Management → enable your terminal app**
+  (Terminal, iTerm, etc.). Without it, every write fails with a plain
+  "Operation not permitted"; the installer will tell you this is
+  likely the cause if it happens.
+- **Each patched binary is re-signed individually, ad hoc,** not just
+  the bundle as a whole. On Apple Silicon the kernel checks a Mach-O's
+  code-signature hashes on *every* launch (not just the first), so an
+  edited-but-unsigned binary gets killed outright. A single bundle-wide
+  `codesign --deep` afterward isn't reliable here — it only walks
+  recognized nested-bundle structures (`.framework`, `.xpc`), not a
+  loose executable sitting in `Resources/bin/`, which is where
+  Antigravity's `language_server` actually lives.
+- **Quarantine is stripped from the whole bundle separately**, so
+  Gatekeeper doesn't additionally flag it as "damaged" on first launch
+  after its outer seal no longer matches.
+- **The background re-patch mechanism is a launchd agent**, not
+  systemd — it watches `/Applications/Antigravity.app` (and
+  `~/Applications/Antigravity.app`) and also re-checks every 30
+  minutes.
+
+## Risks, honestly
+
+- **This evades a restriction Google puts in place on purpose.**
+  Patching their client and working around their eligibility check
+  almost certainly violates their Terms of Service. Use an account you
   can afford to lose, not your primary one.
+- **This only fixes the client-side signal.** If Google's backend is
+  rejecting the request itself, this patch changes nothing for you —
+  see "What this does and does not fix" above.
+- **It writes to another vendor's binaries and re-signs them (macOS)
+  or stops their processes to do so (Windows).** Read `patch_core.py`
+  / `install.ps1` before running them — they're short and
+  straightforward on purpose, specifically so this is easy to verify.
+- **It re-applies itself automatically.** That's the point, but it
+  also means a background component keeps running indefinitely until
+  you uninstall it.
+- You're trusting whatever is in this repo at install time. If you
+  didn't write it yourself, read it first.
 
 ## How it works, if you're curious
 
