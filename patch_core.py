@@ -32,16 +32,26 @@ Usage:
              macOS; harmless no-op elsewhere.
 """
 
+import datetime
 import os
 import stat
 import subprocess
 import sys
+import time
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
 assert len(NEEDLE) == len(REPLACEMENT)
 
 SKIP_SUFFIXES = (".ag-original", ".ag-patch.tmp")
+
+
+def _log(level: str, msg: str, stream=None) -> None:
+    # Every line is timestamped and leveled, since this runs unattended
+    # from a background service/timer most of the time — the only
+    # record of what happened is whatever got logged.
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] [{level}] {msg}", file=stream or sys.stdout, flush=True)
 
 # Executable-format magic numbers we accept as "this might be a client
 # binary worth inspecting". Content (the literal NEEDLE) still gates
@@ -79,7 +89,7 @@ def enclosing_app_bundle(path: str):
     return None
 
 
-def resign_file(path: str) -> None:
+def resign_file(path: str) -> bool:
     # Ad-hoc re-sign the modified binary ITSELF, not just the bundle it
     # lives in. On Apple Silicon the kernel checks a Mach-O's per-page
     # code-signature hashes on every exec (not just on first launch —
@@ -108,25 +118,26 @@ def resign_file(path: str) -> None:
             return False
 
     if run(True):
-        return
-    run(False)
+        return True
+    return run(False)
 
 
-def strip_quarantine(bundle_path: str) -> None:
+def strip_quarantine(bundle_path: str) -> bool:
     # A patched bundle no longer matches its outer seal, so Gatekeeper
     # would assess it as damaged on first launch unless the quarantine
     # flag that triggers that assessment is removed first. Recursive,
     # and fine to call again for every file patched inside the same
     # bundle — xattr on an already-cleared path is a harmless no-op.
     try:
-        subprocess.run(
+        r = subprocess.run(
             ["/usr/bin/xattr", "-dr", "com.apple.quarantine", bundle_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        return r.returncode == 0
     except FileNotFoundError:
-        pass  # xattr not present; nothing more we can do here
+        return False  # xattr not present; nothing more we can do here
 
 
 def patch_one(path: str, do_resign: bool) -> bool:
@@ -150,7 +161,7 @@ def patch_one(path: str, do_resign: bool) -> bool:
         with open(backup, "wb") as fh:
             fh.write(data)
     except OSError as e:
-        print(f"skip ({_explain_write_error(path, e)}): {path}", file=sys.stderr)
+        _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
         return False
 
     new_data = data.replace(NEEDLE, REPLACEMENT)
@@ -161,20 +172,21 @@ def patch_one(path: str, do_resign: bool) -> bool:
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except OSError as e:
-        print(f"skip ({_explain_write_error(path, e)}): {path}", file=sys.stderr)
+        _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
         try:
             os.remove(tmp)
         except OSError:
             pass
         return False
 
-    print(f"patched {count} occurrence(s): {path}")
+    _log("INFO", f"patched {count} occurrence(s): {path}")
 
     if do_resign and sys.platform == "darwin":
-        resign_file(path)
+        if not resign_file(path):
+            _log("WARN", f"could not re-sign (codesign unavailable or failed): {path}")
         bundle = enclosing_app_bundle(path)
-        if bundle:
-            strip_quarantine(bundle)
+        if bundle and not strip_quarantine(bundle):
+            _log("WARN", f"could not strip quarantine flag (xattr unavailable or failed): {bundle}")
 
     return True
 
@@ -225,15 +237,19 @@ def main(argv):
             roots.append(arg)
 
     if not roots:
-        print("usage: patch_core.py [--resign] ROOT [ROOT ...]", file=sys.stderr)
+        _log("ERROR", "usage: patch_core.py [--resign] ROOT [ROOT ...]", sys.stderr)
         return 2
 
+    start = time.monotonic()
     total = 0
     for root in roots:
         total += walk_root(root, do_resign)
+    elapsed = time.monotonic() - start
 
     if total == 0:
-        print("nothing to patch (already patched, or not found yet)")
+        _log("INFO", f"nothing to patch (already patched, or not found yet) [{elapsed:.2f}s]")
+    else:
+        _log("INFO", f"done: patched {total} file(s) in {elapsed:.2f}s")
     return 0
 
 

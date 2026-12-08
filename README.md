@@ -81,11 +81,22 @@ $env:AG_DIRS = "C:\path\to\antigravity"; .\install.ps1
 
 ## Checking it worked
 
-- **Linux**: `systemctl --user status ag-patch.path ag-patch.timer`, logs via `journalctl --user -u ag-patch.service`
-- **macOS**: `launchctl list | grep agpatch`, logs at `~/.local/share/ag_patch/ag-patch.log`
-- **Windows**: `Get-ScheduledTask -TaskName AGPatch | Get-ScheduledTaskInfo`
+Every run — the initial one, and every background re-patch after it —
+is logged with a timestamp and level (`INFO`/`WARN`/`ERROR`) to the
+same plain-text log file, on all three platforms, auto-rotated (kept
+to roughly the last 500 lines) so it never grows unbounded:
 
-Any of them can also be run by hand at any time:
+- **Linux**: `~/.local/share/ag_patch/ag-patch.log`, plus `journalctl --user -u ag-patch.service` for the service's own start/stop events. Service status: `systemctl --user status ag-patch.path ag-patch.timer`
+- **macOS**: `~/.local/share/ag_patch/ag-patch.log`. Agent status: `launchctl list | grep agpatch`
+- **Windows**: `%LOCALAPPDATA%\AGPatch\ag-patch.log`. Task status: `Get-ScheduledTask -TaskName AGPatch | Get-ScheduledTaskInfo`
+
+A line like `[2026-12-08 10:41:58] [INFO] patched 1 occurrence(s): ...`
+means it worked; `[WARN]` means it found something but couldn't write
+(e.g. the macOS App Management permission, or a file still in use) —
+the message explains why and what to do about it.
+
+Any of them can also be run by hand at any time, which prints the same
+leveled lines to the screen as well as the log file:
 
 - Linux/macOS: `~/.local/bin/ag-patch-run.sh`
 - Windows: `& "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1"`
@@ -142,6 +153,25 @@ above for that.
   systemd — it watches `/Applications/Antigravity.app` (and
   `~/Applications/Antigravity.app`) and also re-checks every 30
   minutes.
+
+## Windows-specific notes
+
+- **No equivalent of macOS's re-signing step is needed.** Windows
+  doesn't enforce executable code-signature validity at launch the way
+  Apple Silicon's kernel does — a patched `.exe` just runs. The one
+  soft barrier is SmartScreen, which can show a one-time "keep running
+  anyway" prompt for a downloaded, unsigned/low-reputation file; that's
+  about the file's origin (Mark-of-the-Web), not about this patch
+  specifically, and it's a click-through, not a hard block.
+- **Running processes are stopped before patching**, since Windows
+  (unlike Linux/macOS) locks an executable file while it's open —
+  `language_server.exe`, `agy.exe`, and the main `Antigravity.exe` /
+  `Antigravity IDE.exe` processes are closed automatically first.
+- **The background re-patch mechanism is a Scheduled Task** (not a
+  service), triggered at every logon and every 30 minutes.
+- If Antigravity is installed system-wide under `Program Files`
+  instead of per-user, both the initial patch and the Scheduled Task
+  need to run elevated (Run as Administrator) to write there.
 
 ## Risks, honestly
 
