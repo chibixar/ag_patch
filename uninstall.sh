@@ -1,9 +1,23 @@
 #!/usr/bin/env bash
 # Removes ag_patch's background service and scripts.
-# Does NOT revert the binary patch — see README "Restoring the original
-# binary" if you want Antigravity back to its unpatched state.
+#
+# By default this does NOT revert the binary patch. Pass --restore to
+# also revert every patched file to its original, using the exact
+# roots that were patched — this has to happen before the script that
+# knows those roots (ag-patch-run.sh) is deleted below.
 
 set -uo pipefail
+
+RESTORE=0
+for arg in "$@"; do
+  [ "$arg" = "--restore" ] && RESTORE=1
+done
+
+if [ "$RESTORE" = "1" ] && [ -x "$HOME/.local/bin/ag-patch-run.sh" ]; then
+  echo "Restoring original binaries..."
+  "$HOME/.local/bin/ag-patch-run.sh" --restore || true
+  echo
+fi
 
 OS="$(uname -s)"
 
@@ -27,4 +41,8 @@ rm -f "$HOME/.local/bin/ag-patch-run.sh"
 rm -rf "$HOME/.local/share/ag_patch"
 
 echo "ag_patch scripts and background service removed."
-echo "Patched binaries were left as-is."
+if [ "$RESTORE" = "1" ]; then
+  echo "Original binaries were restored (see output above)."
+else
+  echo "Patched binaries were left as-is. Re-run with --restore to revert them."
+fi

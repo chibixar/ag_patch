@@ -1,0 +1,106 @@
+name: test
+
+# Runs the actual test suites on real runners for every OS this tool
+# targets — including real Windows (with the genuine ScheduledTasks
+# module) and real macOS (with genuine codesign/xattr/Gatekeeper),
+# neither of which can be fully exercised in a Linux-only dev sandbox.
+on:
+  push:
+  pull_request:
+
+jobs:
+  python-core:
+    name: patch_core.py tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        run: python3 -m unittest test_patch_core -v
+
+  powershell-core:
+    name: ag-patch-core.ps1 tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        shell: pwsh
+        run: ./test-patch-core.ps1
+
+  lint-shell:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck install.sh
+          shellcheck uninstall.sh
+
+  parse-powershell:
+    name: PowerShell parser check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse install.ps1 / uninstall.ps1 / ag-patch-core.ps1
+        shell: pwsh
+        run: |
+          $files = @("install.ps1", "uninstall.ps1", "ag-patch-core.ps1")
+          $failed = $false
+          foreach ($f in $files) {
+            $errors = $null
+            $tokens = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              Write-Host "::error file=$f::Parse errors found"
+              $errors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" }
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+
+  embedded-copies-in-sync:
+    name: embedded copies match their standalone source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: patch_core.py embedded in install.sh
+        run: |
+          python3 - <<'PY'
+          content = open('install.sh').read()
+          start_marker = "cat > \"$INSTALL_DIR/patch_core.py\" <<'PATCH_CORE_PY_EOF'\n"
+          end_marker = "\nPATCH_CORE_PY_EOF\n"
+          start = content.index(start_marker) + len(start_marker)
+          end = content.index(end_marker, start)
+          embedded = content[start:end]
+          standalone = open('patch_core.py').read()
+          assert embedded == standalone, "install.sh's embedded patch_core.py has drifted from the standalone file"
+          print("OK: embedded copy matches patch_core.py")
+          PY
+      - name: ag-patch-core.ps1 embedded in install.ps1
+        run: |
+          python3 - <<'PY'
+          content = open('install.ps1').read()
+          start_marker = "$PatcherScript = @'\n"
+          end_marker = "\n'@\n"
+          start = content.index(start_marker) + len(start_marker)
+          end = content.index(end_marker, start)
+          embedded = content[start:end]
+          standalone = open('ag-patch-core.ps1').read().rstrip('\n')
+          assert embedded == standalone, "install.ps1's embedded ag-patch-core.ps1 has drifted from the standalone file"
+          print("OK: embedded copy matches ag-patch-core.ps1")
+          PY
