@@ -9,21 +9,26 @@
 set -uo pipefail
 
 RESTORE=0
+FORCE=0
 for arg in "$@"; do
-  [ "$arg" = "--restore" ] && RESTORE=1
+  case "$arg" in
+    --restore) RESTORE=1 ;;
+    --force)   FORCE=1 ;;
+  esac
 done
-
-if [ "$RESTORE" = "1" ] && [ -x "$HOME/.local/bin/ag-patch-run.sh" ]; then
-  echo "Restoring original binaries..."
-  "$HOME/.local/bin/ag-patch-run.sh" --restore || true
-  echo
-fi
 
 OS="$(uname -s)"
 
+# Disable the background mechanism FIRST: a timer/watch that happens to
+# fire during the restore below would otherwise re-patch the files we
+# just reverted.
 if [ "$OS" = "Darwin" ]; then
   PLIST_PATH="$HOME/Library/LaunchAgents/com.agpatch.patch.plist"
-  launchctl unload "$PLIST_PATH" >/dev/null 2>&1
+  # bootout mirrors the bootstrap used by install.sh; unload is the
+  # fallback for older launchd sessions that don't accept the modern
+  # domain-target form.
+  launchctl bootout "gui/$(id -u)/com.agpatch.patch" >/dev/null 2>&1 \
+    || launchctl unload "$PLIST_PATH" >/dev/null 2>&1
   rm -f "$PLIST_PATH"
   echo "Unloaded and removed launchd agent."
 else
@@ -37,12 +42,35 @@ else
   echo "Disabled and removed systemd user units."
 fi
 
+RESTORE_STATUS=0
+if [ "$RESTORE" = "1" ]; then
+  if [ -x "$HOME/.local/bin/ag-patch-run.sh" ]; then
+    echo "Restoring original binaries..."
+    if [ "$FORCE" = "1" ]; then
+      "$HOME/.local/bin/ag-patch-run.sh" --restore --force
+    else
+      "$HOME/.local/bin/ag-patch-run.sh" --restore
+    fi
+    RESTORE_STATUS=$?
+    echo
+  else
+    echo "Installed runner not found; cannot perform an automatic restore."
+    RESTORE_STATUS=1
+  fi
+fi
+
 rm -f "$HOME/.local/bin/ag-patch-run.sh"
 rm -rf "$HOME/.local/share/ag_patch"
 
 echo "ag_patch scripts and background service removed."
 if [ "$RESTORE" = "1" ]; then
-  echo "Original binaries were restored (see output above)."
+  if [ "$RESTORE_STATUS" = "0" ]; then
+    echo "Restore pass completed (see output above)."
+  else
+    echo "Some binaries were not restored (see WARN lines above)."
+    echo "Their .ag-original backups remain next to the binaries;"
+    echo "reinstall and run --restore --force to overwrite a newer vendor build."
+  fi
 else
   echo "Patched binaries were left as-is. Re-run with --restore to revert them."
 fi

@@ -2,30 +2,57 @@
 #
 # By default this does NOT revert the binary patch. Pass -Restore to
 # also revert every patched file to its original, using the exact
-# roots that were patched — this has to happen before the script that
+# roots that were patched - this has to happen before the script that
 # knows those roots (ag-patch-run.ps1) is deleted below.
 
-param([switch]$Restore)
+param([switch]$Restore, [switch]$Force)
 
 $ErrorActionPreference = "SilentlyContinue"
 
 $InstallDir = Join-Path $env:LOCALAPPDATA "AGPatch"
 $RunnerPath = Join-Path $InstallDir "ag-patch-run.ps1"
 
-if ($Restore -and (Test-Path $RunnerPath)) {
-    Write-Host "Restoring original binaries..."
-    & $RunnerPath -Restore
-    Write-Host ""
-}
-
+# Disable the Scheduled Task FIRST: a run that fires during the restore
+# below would otherwise re-patch the files we just reverted.
 Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false
+if (Get-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue) {
+    # Still present: either the cmdlet path is access-denied on this
+    # account (the same restriction install.ps1 may have hit), or it
+    # was registered via the schtasks.exe fallback in the first place.
+    # schtasks.exe works for a per-user task either way.
+    schtasks.exe /Delete /TN "AGPatch" /F | Out-Null
+}
 Write-Host "Removed Scheduled Task: AGPatch"
+
+$RestoreExit = 0
+if ($Restore) {
+    if (Test-Path $RunnerPath) {
+        Write-Host "Restoring original binaries..."
+        $global:LASTEXITCODE = 0
+        if ($Force) {
+            & $RunnerPath -Restore -Force
+        } else {
+            & $RunnerPath -Restore
+        }
+        $RestoreExit = $LASTEXITCODE
+        Write-Host ""
+    } else {
+        Write-Host "Installed runner not found; cannot perform an automatic restore."
+        $RestoreExit = 1
+    }
+}
 
 Remove-Item -Recurse -Force $InstallDir
 Write-Host "Removed installed scripts under %LOCALAPPDATA%\AGPatch"
 
 if ($Restore) {
-    Write-Host "ag_patch removed. Original binaries were restored (see output above)."
+    if ($RestoreExit -eq 0) {
+        Write-Host "ag_patch removed. Restore pass completed (see output above)."
+    } else {
+        Write-Host "ag_patch removed, but some binaries were not restored (see WARN lines above)."
+        Write-Host "Their .ag-original backups remain next to the binaries;"
+        Write-Host "reinstall and run -Restore -Force to overwrite a newer vendor build."
+    }
 } else {
     Write-Host "ag_patch removed. Patched binaries were left as-is. Re-run with -Restore to revert them."
 }

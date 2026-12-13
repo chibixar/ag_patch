@@ -26,7 +26,7 @@ Safe to run any number of times:
 Usage:
     python3 patch_core.py [--resign] [--dry-run] ROOT [ROOT ...]
     python3 patch_core.py --status ROOT [ROOT ...]
-    python3 patch_core.py --restore ROOT [ROOT ...]
+    python3 patch_core.py --restore [--force] ROOT [ROOT ...]
     python3 patch_core.py --version
 
   --resign    After patching a file inside a macOS .app bundle, ad-hoc
@@ -37,13 +37,18 @@ Usage:
   --dry-run   Report what would be patched without writing anything.
   --restore   Restore original files from their .ag-original backups
               instead of patching. Ignores --resign/--dry-run.
+  --force     With --restore, restore even if the current file no longer
+              matches what was patched (by default a stale backup is
+              refused so a vendor update is never silently clobbered).
   --status    Report each candidate file's current state (PATCHED /
-              UNPATCHED) without changing anything. Ignores the above.
+              UNPATCHED / UNKNOWN) without changing anything.
   --version   Print the version and exit.
 """
 
 import argparse
 import datetime
+import hashlib
+import mmap
 import os
 import stat
 import subprocess
@@ -54,13 +59,21 @@ if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
 assert len(NEEDLE) == len(REPLACEMENT)
 
-SKIP_SUFFIXES = (".ag-original", ".ag-patch.tmp", ".ag-restore.tmp")
+SKIP_SUFFIXES = (".ag-original", ".ag-patch.tmp", ".ag-restore.tmp", ".ag-patched")
+
+# Restore outcomes. A bool cannot distinguish "there was no backup" from
+# "the guard refused to touch a newer vendor build", and uninstallers need
+# that distinction to avoid claiming success after a refused restore.
+RESTORE_RESTORED = "restored"
+RESTORE_REFUSED = "refused"
+RESTORE_NONE = "none"
+RESTORE_ERROR = "error"
 
 # Executable-format magic numbers we accept as "this might be a client
 # binary worth inspecting". Content (the literal NEEDLE) still gates
@@ -196,99 +209,276 @@ def _explain_write_error(path: str, e: OSError) -> str:
     return f"write failed, file may be running: {e}"
 
 
-def iter_candidate_files(root: str):
+def iter_candidate_files(root: str, include_backups: bool = False):
     """Yield every real (symlink-resolved) path under `root`, whether
     `root` is a single file (e.g. a CLI binary passed directly) or a
-    directory to recurse into. Backup/temp files are never yielded."""
+    directory to recurse into. Backup/temp files are never yielded.
+
+    When `include_backups` is true, a sibling .ag-original whose target
+    has been deleted is yielded as that target path, so restore can
+    recreate the original binary. Existing targets are yielded normally,
+    once.
+    """
     if os.path.isfile(root) or os.path.islink(root):
-        yield os.path.realpath(root)
+        real = os.path.realpath(root)
+        if include_backups and real.endswith(".ag-original"):
+            yield real[:-len(".ag-original")]
+            return
+        yield real
         return
     if not os.path.isdir(root):
         return
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=True):
+    # followlinks=True is intentional (Antigravity installs can live behind
+    # symlinks), but without tracking directory identity a symlink cycle
+    # makes os.walk recurse forever. (dev, ino) identifies a directory even
+    # when reached through a different path.
+    visited = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        try:
+            st = os.stat(dirpath)
+        except OSError:
+            dirnames[:] = []
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in visited:
+            dirnames[:] = []  # stop os.walk from following this cycle
+            continue
+        visited.add(key)
         for name in filenames:
+            if name.endswith(".ag-original"):
+                if include_backups:
+                    target = os.path.realpath(os.path.join(dirpath, name))[:-len(".ag-original")]
+                    if not os.path.exists(target):
+                        yield target
+                continue
             if name.endswith(SKIP_SUFFIXES):
                 continue
             yield os.path.realpath(os.path.join(dirpath, name))
 
 
+_COPY_CHUNK = 4 * 1024 * 1024
+
+
+def _copy_mm_range(out, mm, start: int, end: int, hasher=None) -> None:
+    # Copy a bounded slice at a time. Slicing the whole mapping at once
+    # (mm[:]) would materialize the entire file as a second in-memory copy,
+    # which is exactly what this rewrite exists to avoid.
+    pos = start
+    while pos < end:
+        nxt = min(pos + _COPY_CHUNK, end)
+        chunk = mm[pos:nxt]
+        out.write(chunk)
+        if hasher is not None:
+            hasher.update(chunk)
+        pos = nxt
+
+
+def _count_needle(mm, needle: bytes) -> int:
+    count = 0
+    pos = 0
+    while True:
+        found = mm.find(needle, pos)
+        if found == -1:
+            return count
+        count += 1
+        pos = found + len(needle)
+
+
+def _copy_xattrs(src: str, dst: str) -> None:
+    if not hasattr(os, "listxattr"):
+        return
+    try:
+        names = os.listxattr(src)
+    except OSError:
+        return
+    for name in names:
+        try:
+            os.setxattr(dst, name, os.getxattr(src, name))
+        except OSError:
+            pass  # not permitted for this xattr; keep the rest
+
+
 def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
+        fh = open(path, "rb")
     except OSError:
         return False
 
-    if not looks_like_binary(data):
-        return False
-
-    count = data.count(NEEDLE)
-    if count == 0:
-        return False
-
-    if dry_run:
-        _log("INFO", f"would patch {count} occurrence(s): {path}")
-        return True
-
-    mode = stat.S_IMODE(os.stat(path).st_mode)
-
-    backup = path + ".ag-original"
+    mm = None
     try:
-        with open(backup, "wb") as fh:
-            fh.write(data)
-    except OSError as e:
-        _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
-        return False
-
-    new_data = data.replace(NEEDLE, REPLACEMENT)
-    tmp = path + ".ag-patch.tmp"
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(new_data)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except OSError as e:
-        _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
         try:
-            os.remove(tmp)
+            size = os.fstat(fh.fileno()).st_size
+            if size < len(NEEDLE) or not looks_like_binary(fh.read(4)):
+                return False
+            mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+        except (OSError, ValueError):
+            return False
+
+        count = _count_needle(mm, NEEDLE)
+        if count == 0:
+            return False
+
+        if dry_run:
+            _log("INFO", f"would patch {count} occurrence(s): {path}")
+            return True
+
+        st = os.stat(path)
+        mode = stat.S_IMODE(st.st_mode)
+
+        backup = path + ".ag-original"
+        try:
+            with open(backup, "wb") as bf:
+                _copy_mm_range(bf, mm, 0, size)
+        except OSError as e:
+            _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
+            return False
+
+        # Stream the patched output instead of building data.replace(...) in
+        # memory; scan the mapping again rather than keeping an offset list.
+        tmp = path + ".ag-patch.tmp"
+        hasher = hashlib.sha256()
+        try:
+            with open(tmp, "wb") as tf:
+                prev = 0
+                search = 0
+                while True:
+                    found = mm.find(NEEDLE, search)
+                    if found == -1:
+                        break
+                    if found > prev:
+                        _copy_mm_range(tf, mm, prev, found, hasher)
+                    tf.write(REPLACEMENT)
+                    hasher.update(REPLACEMENT)
+                    prev = found + len(NEEDLE)
+                    search = prev
+                if prev < size:
+                    _copy_mm_range(tf, mm, prev, size, hasher)
+            os.chmod(tmp, mode)
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except (OSError, AttributeError):
+                pass
+            _copy_xattrs(path, tmp)
+            os.replace(tmp, path)
+        except OSError as e:
+            _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False
+
+        _log("INFO", f"patched {count} occurrence(s): {path}")
+
+        # Record what we actually wrote so a later --restore can tell "this is
+        # still my patched file" from "the vendor replaced it since". A sidecar
+        # hash is used instead of mtimes because the patched file is naturally
+        # written a moment after its backup, so mtime alone cannot distinguish
+        # a normal patched file from a stale backup after an update.
+        try:
+            with open(path + ".ag-patched", "w", encoding="ascii") as mf:
+                mf.write(hasher.hexdigest() + "\n")
         except OSError:
-            pass
+            pass  # best effort; restore falls back to a content check below
+
+        if do_resign and sys.platform == "darwin":
+            if not resign_file(path):
+                _log("WARN", f"could not re-sign (codesign unavailable or failed): {path}")
+            bundle = enclosing_app_bundle(path)
+            if bundle and not strip_quarantine(bundle):
+                _log("WARN", f"could not strip quarantine flag (xattr unavailable or failed): {bundle}")
+
+        return True
+    finally:
+        if mm is not None:
+            mm.close()
+        fh.close()
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _file_contains(path: str, needle: bytes) -> bool:
+    # Streaming search used only for the legacy (no-sidecar) restore check,
+    # so this never loads a whole binary into memory.
+    try:
+        with open(path, "rb") as fh:
+            overlap = b""
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    return False
+                if needle in overlap + chunk:
+                    return True
+                overlap = (overlap + chunk)[-(len(needle) - 1):]
+    except OSError:
         return False
 
-    _log("INFO", f"patched {count} occurrence(s): {path}")
 
-    if do_resign and sys.platform == "darwin":
-        if not resign_file(path):
-            _log("WARN", f"could not re-sign (codesign unavailable or failed): {path}")
-        bundle = enclosing_app_bundle(path)
-        if bundle and not strip_quarantine(bundle):
-            _log("WARN", f"could not strip quarantine flag (xattr unavailable or failed): {bundle}")
-
-    return True
-
-
-def restore_one(path: str) -> bool:
+def restore_one_with_status(path: str, force: bool = False) -> str:
     backup = path + ".ag-original"
     if not os.path.isfile(backup):
-        return False
+        return RESTORE_NONE
+
+    # Refuse to overwrite a binary that changed after we patched it: that
+    # almost always means the vendor shipped an update, and restoring our
+    # old backup over it would silently downgrade/corrupt it. A missing
+    # target is different: there is nothing to clobber, and recreating it
+    # from the backup is exactly what the user asked for.
+    marker = path + ".ag-patched"
+    if not force and os.path.exists(path):
+        if os.path.isfile(marker):
+            try:
+                with open(marker, "r", encoding="ascii") as mf:
+                    expected = mf.read().strip()
+            except OSError:
+                expected = ""
+            try:
+                actual = _sha256_file(path)
+            except OSError:
+                actual = ""
+            if not expected or actual != expected:
+                _log("WARN", f"refusing to restore: {path}: current file changed "
+                              "since it was patched (use --force to override)", sys.stderr)
+                return RESTORE_REFUSED
+        elif _file_contains(path, NEEDLE):
+            # Legacy installs have no sidecar. If the current binary still
+            # contains the original needle, it is an unpatched (newer)
+            # vendor build, so the sibling backup is stale.
+            _log("WARN", f"refusing to restore: {path}: backup looks stale "
+                          "(current file is unpatched; use --force to override)", sys.stderr)
+            return RESTORE_REFUSED
 
     try:
-        with open(backup, "rb") as fh:
-            data = fh.read()
-    except OSError as e:
-        _log("WARN", f"skip restore: {backup}: cannot read backup: {e}", sys.stderr)
-        return False
-
-    try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
+        st = os.stat(path)
     except OSError:
-        mode = 0o755  # original file is gone for some reason; best effort
+        st = None
+    mode = stat.S_IMODE(st.st_mode) if st is not None else 0o755
 
+    # Stream the backup instead of materializing it in memory: backups are
+    # full copies of the binaries, which can be hundreds of MB. Metadata is
+    # copied from the current target when it still exists, matching the
+    # patch path's mode/chown/xattr behavior.
     tmp = path + ".ag-restore.tmp"
     try:
-        with open(tmp, "wb") as fh:
-            fh.write(data)
+        with open(backup, "rb") as bf, open(tmp, "wb") as tf:
+            while True:
+                chunk = bf.read(_COPY_CHUNK)
+                if not chunk:
+                    break
+                tf.write(chunk)
         os.chmod(tmp, mode)
+        if st is not None:
+            try:
+                os.chown(tmp, st.st_uid, st.st_gid)
+            except (OSError, AttributeError):
+                pass
+            _copy_xattrs(path, tmp)
         os.replace(tmp, path)
     except OSError as e:
         _log("WARN", f"skip restore: {path}: {_explain_write_error(path, e)}", sys.stderr)
@@ -296,30 +486,47 @@ def restore_one(path: str) -> bool:
             os.remove(tmp)
         except OSError:
             pass
-        return False
+        return RESTORE_ERROR
 
     _log("INFO", f"restored original: {path}")
-    return True
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+    return RESTORE_RESTORED
+
+
+def restore_one(path: str, force: bool = False) -> bool:
+    return restore_one_with_status(path, force) == RESTORE_RESTORED
 
 
 def status_one(path: str):
     """Return a dict describing this candidate file's state, or None
     if it isn't a recognized binary at all (nothing to report)."""
     try:
-        with open(path, "rb") as fh:
-            data = fh.read()
+        fh = open(path, "rb")
     except OSError:
         return None
 
-    if not looks_like_binary(data):
-        return None
-
-    if NEEDLE in data:
-        state = "UNPATCHED"
-    elif REPLACEMENT in data:
-        state = "PATCHED"
-    else:
-        state = "UNKNOWN"  # a binary we recognize, but neither marker present
+    mm = None
+    try:
+        try:
+            size = os.fstat(fh.fileno()).st_size
+            if size < 4 or not looks_like_binary(fh.read(4)):
+                return None
+            mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+            if mm.find(NEEDLE) != -1:
+                state = "UNPATCHED"
+            elif mm.find(REPLACEMENT) != -1:
+                state = "PATCHED"
+            else:
+                state = "UNKNOWN"  # recognized binary, but neither marker present
+        except (OSError, ValueError):
+            return None
+    finally:
+        if mm is not None:
+            mm.close()
+        fh.close()
 
     return {
         "path": path,
@@ -332,8 +539,20 @@ def walk_patch(root: str, do_resign: bool, dry_run: bool) -> int:
     return sum(1 for p in iter_candidate_files(root) if patch_one(p, do_resign, dry_run))
 
 
-def walk_restore(root: str) -> int:
-    return sum(1 for p in iter_candidate_files(root) if restore_one(p))
+def walk_restore_report(root: str, force: bool = False) -> dict:
+    report = {
+        RESTORE_RESTORED: 0,
+        RESTORE_REFUSED: 0,
+        RESTORE_NONE: 0,
+        RESTORE_ERROR: 0,
+    }
+    for path in iter_candidate_files(root, include_backups=True):
+        report[restore_one_with_status(path, force)] += 1
+    return report
+
+
+def walk_restore(root: str, force: bool = False) -> int:
+    return walk_restore_report(root, force)[RESTORE_RESTORED]
 
 
 def walk_status(root: str, out: list) -> None:
@@ -357,6 +576,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Report what would be patched without writing anything")
     p.add_argument("--restore", action="store_true",
                     help="Restore originals from .ag-original backups instead of patching")
+    p.add_argument("--force", action="store_true",
+                    help="With --restore, restore even if the current file changed since patching")
     p.add_argument("--status", action="store_true",
                     help="Report current patch status without changing anything")
     p.add_argument("--version", action="version", version=f"ag_patch {VERSION}")
@@ -368,6 +589,19 @@ def main(argv):
     args = parser.parse_args(argv)
 
     if not args.roots:
+        # The installed runner always supplies roots, but a direct CLI call
+        # with only a read-only/manual flag is a legitimate "nothing to do
+        # yet" state rather than a usage error. A plain patch with no roots
+        # still is a usage error: it is almost certainly a mistake.
+        if args.status:
+            _log("INFO", "Antigravity not found under any of the given roots")
+            return 0
+        if args.restore:
+            _log("INFO", "nothing to restore (no backups found)")
+            return 0
+        if args.dry_run:
+            _log("INFO", "nothing to patch (already patched, or not found yet)")
+            return 0
         parser.print_usage(sys.stderr)
         _log("ERROR", "no ROOT given", sys.stderr)
         return 2
@@ -383,20 +617,36 @@ def main(argv):
             _log("INFO", f"{s['state']:<9} {backup_note:<17} {s['path']}")
         patched_n = sum(1 for s in statuses if s["state"] == "PATCHED")
         unpatched_n = sum(1 for s in statuses if s["state"] == "UNPATCHED")
+        unknown_n = sum(1 for s in statuses if s["state"] == "UNKNOWN")
+        if unknown_n:
+            _log("WARN", f"{unknown_n} recognized binary/binaries had neither marker; "
+                          "the vendor may have renamed the field", sys.stderr)
         elapsed = time.monotonic() - start
-        _log("INFO", f"status: {patched_n} patched, {unpatched_n} unpatched "
-                      f"({len(statuses)} binaries checked) [{elapsed:.2f}s]")
+        _log("INFO", f"status: {patched_n} patched, {unpatched_n} unpatched, "
+                      f"{unknown_n} unknown ({len(statuses)} binaries checked) [{elapsed:.2f}s]")
         return 0
 
     if args.restore:
-        total = 0
+        report = {
+            RESTORE_RESTORED: 0,
+            RESTORE_REFUSED: 0,
+            RESTORE_NONE: 0,
+            RESTORE_ERROR: 0,
+        }
         for root in args.roots:
-            total += walk_restore(root)
+            partial = walk_restore_report(root, args.force)
+            for key in report:
+                report[key] += partial[key]
         elapsed = time.monotonic() - start
-        if total == 0:
+        if report[RESTORE_REFUSED] or report[RESTORE_ERROR]:
+            _log("WARN", f"restore incomplete: {report[RESTORE_RESTORED]} restored, "
+                          f"{report[RESTORE_REFUSED]} refused, {report[RESTORE_ERROR]} failed "
+                          f"[{elapsed:.2f}s]", sys.stderr)
+            return 3
+        if report[RESTORE_RESTORED] == 0:
             _log("INFO", f"nothing to restore (no backups found) [{elapsed:.2f}s]")
         else:
-            _log("INFO", f"done: restored {total} file(s) in {elapsed:.2f}s")
+            _log("INFO", f"done: restored {report[RESTORE_RESTORED]} file(s) in {elapsed:.2f}s")
         return 0
 
     total = 0

@@ -2,7 +2,7 @@
 #
 # Run with:  pwsh -NoProfile -File test-patch-core.ps1
 #
-# No external test framework (e.g. Pester) required — plain assertions,
+# No external test framework (e.g. Pester) required - plain assertions,
 # so this runs anywhere pwsh does, including GitHub Actions' hosted
 # runners with zero setup. Exits non-zero if any assertion fails.
 
@@ -44,18 +44,22 @@ function New-FakePE {
 }
 
 function Invoke-Core {
-    # Hashtable splatting (@params), not array splatting (@array) — an
+    # Hashtable splatting (@params), not array splatting (@array) - an
     # array splat binds purely positionally, so a flag-like string in
     # it is NOT recognized as a named parameter; it silently becomes a
     # positional value instead. This was caught by actually running it:
     # "-Roots" ended up as a literal value of -Roots itself rather than
     # a switch, and the real path argument was dropped entirely.
-    param([string]$RootPath, [switch]$DryRunFlag, [switch]$RestoreFlag, [switch]$StatusFlag)
+    param([string]$RootPath, [switch]$DryRunFlag, [switch]$RestoreFlag, [switch]$StatusFlag, [switch]$ForceFlag, [switch]$NoKillFlag)
     $params = @{ Roots = @($RootPath) }
     if ($DryRunFlag) { $params["DryRun"] = $true }
     if ($RestoreFlag) { $params["Restore"] = $true }
     if ($StatusFlag) { $params["Status"] = $true }
-    & $CorePath @params *>&1 | Out-String
+    if ($ForceFlag) { $params["Force"] = $true }
+    if ($NoKillFlag) { $params["NoKill"] = $true }
+    $out = & $CorePath @params *>&1 | Out-String
+    $global:LASTEXITCODE = $LASTEXITCODE
+    return $out
 }
 
 # --- Fresh patch: same length, backup matches original, content correct ---
@@ -95,6 +99,19 @@ Invoke-Core -RootPath $file | Out-Null
 $bytes = [System.IO.File]::ReadAllBytes($file)
 $text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString($bytes)
 Assert-True $text.Contains("inexigible") "single-file root: patched correctly"
+Remove-Item -Recurse -Force $dir
+
+# --- Late install: root absent at first, binary appears later ---
+$dir = New-ScratchDir
+$root = Join-Path $dir "not-installed-yet"
+$out = Invoke-Core -RootPath $root
+Assert-True ($out -match "not found|nothing to patch") "late install: missing root is a clean no-op"
+$file = Join-Path $root "language_server.exe"
+New-FakePE -Path $file -Payload "ineligible"
+Invoke-Core -RootPath $root | Out-Null
+$bytes = [System.IO.File]::ReadAllBytes($file)
+$text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString($bytes)
+Assert-True $text.Contains("inexigible") "late install: binary created later is patched on next run"
 Remove-Item -Recurse -Force $dir
 
 # --- Update simulation: backup refreshes to match the new pristine version ---
@@ -149,6 +166,41 @@ $out = Invoke-Core -RootPath $dir -RestoreFlag
 Assert-True ($out -match "nothing to restore") "restore: no-backup case reports nothing to restore"
 Remove-Item -Recurse -Force $dir
 
+# --- Restore recreates a binary that was deleted after patching ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible_tiers"
+$original = [System.IO.File]::ReadAllBytes($file)
+Invoke-Core -RootPath $dir | Out-Null
+Remove-Item -Force $file
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "restored original") "restore: missing target is recreated from backup"
+$restored = [System.IO.File]::ReadAllBytes($file)
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, $restored)) "restore: recreated file matches original"
+Assert-True (-not (Test-Path "$file.ag-patched")) "restore: recreated file clears the sidecar"
+Remove-Item -Recurse -Force $dir
+
+# --- Stale backup: restore refuses after the binary changed post-patch ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+Invoke-Core -RootPath $dir | Out-Null
+New-FakePE -Path $file -Payload "ineligible v2 NEWVERSION"
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "refusing to restore") "stale restore: refused, not silently applied"
+Assert-Equal 3 $LASTEXITCODE "stale restore: exits with code 3"
+Assert-True ($out -match "restore incomplete") "stale restore: summary reports an incomplete restore"
+$text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString([System.IO.File]::ReadAllBytes($file))
+Assert-True $text.Contains("NEWVERSION") "stale restore: newer vendor binary left intact"
+
+# --- -Force overrides the stale-backup guard ---
+$out = Invoke-Core -RootPath $dir -RestoreFlag -ForceFlag
+Assert-True ($out -match "restored original") "force restore: overrides the guard"
+$text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString([System.IO.File]::ReadAllBytes($file))
+Assert-True $text.Contains("v1") "force restore: original v1 restored"
+Assert-True (-not (Test-Path "$file.ag-patched")) "force restore: sidecar removed"
+Remove-Item -Recurse -Force $dir
+
 # --- Status: reports UNPATCHED / PATCHED correctly, modifies nothing ---
 $dir = New-ScratchDir
 $file = Join-Path $dir "agy.exe"
@@ -165,11 +217,30 @@ Assert-True ($out -match "PATCHED") "status: reports PATCHED after patching"
 Assert-True ($out -match "backup present") "status: reports backup presence"
 Remove-Item -Recurse -Force $dir
 
+# --- Status: UNKNOWN when a PE has neither marker (e.g. vendor renamed it) ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "some other field name"
+$out = Invoke-Core -RootPath $dir -StatusFlag
+Assert-True ($out -match "UNKNOWN") "status: reports UNKNOWN when neither marker is present"
+Assert-True ($out -match "renamed the field") "status: warns that the vendor may have renamed the field"
+Remove-Item -Recurse -Force $dir
+
+# --- -NoKill: patching still works with process-stopping disabled ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible"
+Invoke-Core -RootPath $dir -NoKillFlag | Out-Null
+$bytes = [System.IO.File]::ReadAllBytes($file)
+$text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString($bytes)
+Assert-True $text.Contains("inexigible") "-NoKill: patching still succeeds"
+Remove-Item -Recurse -Force $dir
+
 # --- Version flag ---
 $out = & $CorePath -Version *>&1 | Out-String
 Assert-True ($out -match "ag_patch \d+\.\d+\.\d+") "version: prints a semver-looking string"
 
-# --- No roots given is a clean, reported error (not a crash) ---
+# --- No roots given at all ($Roots is $null) is a usage error ---
 $dir = New-ScratchDir
 Push-Location $dir
 try {
@@ -178,8 +249,15 @@ try {
 } finally {
     Pop-Location
 }
-Assert-Equal 2 $exitCode "no-roots: exits with code 2"
+Assert-Equal 2 $exitCode "no-roots (null): exits with code 2"
 Remove-Item -Recurse -Force $dir
+
+# --- -Roots explicitly an empty array is NOT an error (legitimate
+#     "nothing installed yet" state, e.g. from the generated runner) ---
+$out = & $CorePath -Roots @() *>&1 | Out-String
+$exitCode = $LASTEXITCODE
+Assert-Equal 0 $exitCode "no-roots (empty array): exits with code 0, not an error"
+Assert-True ($out -match "not found") "no-roots (empty array): reported as INFO, not usage error"
 
 Write-Host ""
 Write-Host "Ran $($script:TestsRun) assertions, $($script:TestsFailed) failed." -ForegroundColor $(if ($script:TestsFailed -eq 0) { "Green" } else { "Red" })

@@ -1,0 +1,99 @@
+# AGENTS.md
+
+## Project
+
+`ag_patch` rewrites the ASCII field name `ineligible` to `inexigible` in
+Antigravity's client binaries (same length, so byte offsets do not move).
+It targets Linux, macOS, and Windows, and installs a background
+re-patch mechanism so vendor updates are picked up automatically.
+
+Relevant entry points:
+
+- `patch_core.py` - POSIX core patcher
+- `ag-patch-core.ps1` - Windows core patcher
+- `install.sh` / `install.ps1` - self-contained installers
+- `uninstall.sh` / `uninstall.ps1` - service removal and optional restore
+- `test_patch_core.py` / `test-patch-core.ps1` - test suites
+- `.github/workflows/test.yml` - CI across Linux, macOS, and Windows
+
+## Hard constraints
+
+- Keep the patch scoped to the `ineligible` -> `inexigible` byte rewrite.
+  Never add networking, proxy, DNS, telemetry, or licensing changes.
+- Use only the standard library. Do not add runtime or test dependencies.
+- `install.ps1`, `uninstall.ps1`, and `ag-patch-core.ps1` must stay pure
+  ASCII. Windows PowerShell 5.1 decodes BOM-less files with the system
+  ANSI code page; one non-ASCII byte can silently break parsing. Use a
+  plain `-`, never an em dash.
+- `install.sh` embeds a byte-identical copy of `patch_core.py`.
+  `install.ps1` embeds a copy of `ag-patch-core.ps1` (without the final
+  newline). Any edit to a standalone core must be synced into its
+  embedded copy in the same change.
+- Keep the version string identical in all four places:
+  `patch_core.py`, `install.sh`, `ag-patch-core.ps1`, and `install.ps1`.
+- Treat the current working tree as the source of truth. Do not revert,
+  reset, or discard existing changes. Do not commit or push unless the
+  user explicitly asks.
+
+## Commands
+
+Run these from the repository root:
+
+```bash
+python3 -m unittest test_patch_core -v
+python3 -m py_compile patch_core.py
+bash -n install.sh uninstall.sh
+shellcheck install.sh uninstall.sh
+pwsh -NoProfile -File test-patch-core.ps1
+```
+
+Notes:
+
+- `pwsh` may not be installed locally. PowerShell coverage still runs in
+  CI under both PowerShell 7+ and Windows PowerShell 5.1.
+- The install integration tests in `test_patch_core.py` run only on
+  Linux by design.
+- CI also runs the embedded-copy equality checks and the four-way
+  version consistency check in `.github/workflows/test.yml`. Run those
+  checks after touching either embedded copy.
+- CI byte-scans `install.ps1`, `uninstall.ps1`, and `ag-patch-core.ps1`
+  for non-ASCII bytes.
+
+## Core behavior invariants
+
+- A patch writes `<file>.ag-original` before editing and
+  `<file>.ag-patched` with the SHA-256 of the bytes actually written.
+- `SKIP_SUFFIXES` / the PowerShell equivalent must always exclude
+  `.ag-original`, `.ag-patch.tmp`, `.ag-restore.tmp`, and `.ag-patched`.
+- Restore must refuse to overwrite a binary that changed after patching
+  (exit code `3` when any file is refused or fails). A missing target is
+  safe to recreate from its backup.
+- Restore should stream the backup and preserve the target's mode,
+  ownership, and POSIX xattrs when the target still exists.
+- `--pause` / `-Pause` creates `<install dir>/paused`; background and
+  plain runs skip while it exists. `--status`, `--restore`, and
+  `--dry-run` still work. `--resume` / `-Resume` removes the marker and
+  runs a normal patch pass.
+- `--status`/`-Status` reports `PATCHED`, `UNPATCHED`, or `UNKNOWN` and
+  must not write anything.
+
+## Style
+
+- Comments should explain why, not restate the code.
+- Keep log lines timestamped and leveled (`INFO`, `WARN`, `ERROR`).
+- Warnings should tell the user what to do next (`use --force`,
+  `use --resume`, grant App Management, etc.).
+- Do not reformat or refactor unrelated code while fixing a bug.
+- Update `README.md` when user-visible behavior or commands change.
+- Bump the shared version for behavior changes; minor for new features,
+  patch for fixes.
+
+## Verification before finishing
+
+1. Run the Python tests and `py_compile`.
+2. Run `bash -n` and ShellCheck if available.
+3. Run the PowerShell tests if `pwsh` is available.
+4. Confirm the embedded copies match their standalone sources.
+5. Confirm all four version strings agree.
+6. Confirm the three `.ps1` files are pure ASCII.
+7. Review `git diff` and do not commit unless asked.

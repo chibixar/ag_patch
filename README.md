@@ -78,12 +78,25 @@ requires re-running the installer:
 | Preview only, change nothing | `ag-patch-run.sh --dry-run` | `ag-patch-run.ps1 -DryRun` |
 | Check current state | `ag-patch-run.sh --status` | `ag-patch-run.ps1 -Status` |
 | Revert to the original vendor files | `ag-patch-run.sh --restore` | `ag-patch-run.ps1 -Restore` |
-| Print the version | `python3 patch_core.py --version` | `ag-patch-core.ps1 -Version` |
+| Force a restore despite a newer/changed binary | `ag-patch-run.sh --restore --force` | `ag-patch-run.ps1 -Restore -Force` |
+| Pause background re-patching | `ag-patch-run.sh --pause` | `ag-patch-run.ps1 -Pause` |
+| Resume background re-patching (and patch now) | `ag-patch-run.sh --resume` | `ag-patch-run.ps1 -Resume` |
+| Patch without stopping running processes | n/a (not locked on POSIX) | `ag-patch-run.ps1 -NoKill` |
+| Print the version | `python3 ~/.local/share/ag_patch/patch_core.py --version` | `& "$env:LOCALAPPDATA\AGPatch\ag-patch.ps1" -Version` |
 
-`--status` reports each binary as `PATCHED` or `UNPATCHED`, with
-whether a backup exists, and touches nothing. `--restore` and
-`--dry-run` are mutually clear about which one actually writes
-anything — only the plain, flag-less run and `--restore` do.
+`--status` reports each binary as `PATCHED`, `UNPATCHED`, or `UNKNOWN`
+(recognized binary, but neither marker found — the vendor may have
+renamed the field; it also emits a `WARN` when that happens), with
+whether a backup exists, and touches nothing. `--status` and
+`--dry-run` never write; only the plain, flag-less run and `--restore`
+do.
+
+`--pause`/`-Pause` stops the background service, timer, or Scheduled
+Task from applying new patches; `--status`, `--restore`, and
+`--dry-run` still work while paused. `--resume`/`-Resume` removes the
+pause marker and immediately runs a normal patch pass. A manual restore
+does not pause automatically, so use `--restore --pause` if you want to
+revert and keep the timer from re-patching.
 
 ## What each installer does
 
@@ -91,8 +104,13 @@ anything — only the plain, flag-less run and `--restore` do.
 |---|---|---|---|
 | Finds Antigravity | `~/.local/share/antigravity`, `/opt/antigravity`, CLI at `~/.local/bin/agy` | `/Applications/Antigravity.app`, `~/Applications/Antigravity.app` | Any `*Antigravity*` folder under `%LOCALAPPDATA%\Programs`, Program Files |
 | Patches it now | ✓ | ✓ (then ad-hoc re-signs the app bundle and clears quarantine, or Gatekeeper refuses to launch it) | ✓ (stops any running Antigravity/language_server process first, since Windows locks open executables) |
-| Re-patches after updates | systemd user **path** unit (fires on change) + **timer** every 30 min as a backup | launchd agent with `WatchPaths` + a 30 min interval | Scheduled Task, triggered at logon + every 30 min |
+| Re-patches after updates | systemd user **path** unit (fires on change) + **timer** every 30 min as a backup | launchd agent with `WatchPaths` for existing roots/parents + a 30 min interval | Scheduled Task, triggered at logon + every 30 min |
 | Needs admin/sudo? | No, if installed per-user (default). `/opt` installs need one manual elevated step — see below. | No | No, if installed per-user (default, under `%LOCALAPPDATA%`). System-wide Program Files installs need Run-as-Administrator. |
+
+The installers bake in the *candidate* install locations even when
+Antigravity isn't there yet, and re-check the defaults before each
+Windows run, so installing Antigravity after ag_patch still gets picked
+up by the next background run without re-running the installer.
 
 If Antigravity isn't in one of the default locations, point at it manually:
 
@@ -114,12 +132,15 @@ to roughly the last 500 lines) so it never grows unbounded:
 
 - **Linux**: `~/.local/share/ag_patch/ag-patch.log`, plus `journalctl --user -u ag-patch.service` for the service's own start/stop events. Service status: `systemctl --user status ag-patch.path ag-patch.timer`
 - **macOS**: `~/.local/share/ag_patch/ag-patch.log`. Agent status: `launchctl list | grep agpatch`
-- **Windows**: `%LOCALAPPDATA%\AGPatch\ag-patch.log`. Task status: `Get-ScheduledTask -TaskName AGPatch | Get-ScheduledTaskInfo`
+- **Windows**: `%LOCALAPPDATA%\AGPatch\ag-patch.log`. Task status: `schtasks /Query /TN AGPatch /V /FO LIST` (works whether the task was registered via the cmdlets or the `schtasks.exe` fallback — see below)
 
 A line like `[2026-12-08 10:41:58] [INFO] patched 1 occurrence(s): ...`
 means it worked; `[WARN]` means it found something but couldn't write
 (e.g. the macOS App Management permission, or a file still in use) —
-the message explains why and what to do about it.
+the message explains why and what to do about it. `[INFO] Antigravity
+not found under any of the given roots` is a normal, routine state —
+expected every 30 minutes on a machine where it isn't installed yet,
+not a sign anything is broken.
 
 Any of them can also be run by hand at any time, which prints the same
 leveled lines to the screen as well as the log file:
@@ -132,13 +153,25 @@ leveled lines to the screen as well as the log file:
 Every file this patches gets a sibling backup written right before each
 patch (`<file>.ag-original`), refreshed every time so it always matches
 whatever version is currently installed (not a stale copy from an
-earlier update). The built-in command above does this automatically:
+earlier update). A second tiny sidecar (`<file>.ag-patched`) records a
+hash of what was actually written, so `--restore`/`-Restore` can refuse
+to put an old backup over a binary the vendor replaced after patching:
+in that case it logs a `WARN` and restores nothing unless you add
+`--force`/`-Force`. Restore exits nonzero when any file was refused or
+failed, so uninstallers no longer report an incomplete restore as a
+success. A binary that was deleted after patching is recreated from its
+backup, since there is nothing newer to clobber. The built-in command above does this
+automatically:
 
 ```bash
 ~/.local/bin/ag-patch-run.sh --restore
+~/.local/bin/ag-patch-run.sh --restore --force   # override the guard
+~/.local/bin/ag-patch-run.sh --restore --pause   # revert and stop the timer
 ```
 ```powershell
 & "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1" -Restore
+& "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1" -Restore -Force  # override
+& "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1" -Restore -Pause  # revert and stop the task
 ```
 
 That's just automating the same thing this does by hand, if you'd
@@ -156,16 +189,24 @@ Copy-Item "C:\path\to\language_server.exe.ag-original" "C:\path\to\language_serv
 ```bash
 bash uninstall.sh                 # Linux/macOS — leaves the patch in place
 bash uninstall.sh --restore       # ...or also revert every patched file first
+bash uninstall.sh --restore --force  # ...even if a binary changed since patching
 ```
 ```powershell
 .\uninstall.ps1                   # Windows — leaves the patch in place
 .\uninstall.ps1 -Restore          # ...or also revert every patched file first
+.\uninstall.ps1 -Restore -Force   # ...even if a binary changed since patching
 ```
 
 Either way, this removes the background service/scheduled task and the
-installed scripts. Without `--restore`/`-Restore`, the patch itself is
-left exactly as it was — some people uninstall just the automation
-while keeping Antigravity patched, which is why this isn't automatic.
+installed scripts. The service/task is disabled *before* any restore,
+so a timer that fires mid-restore cannot re-patch what was just
+reverted. Without `--restore`/`-Restore`, the patch itself is left
+exactly as it was — some people uninstall just the automation while
+keeping Antigravity patched, which is why this isn't automatic. If a
+restore is refused or fails because a binary changed after patching,
+uninstall says so instead of claiming success; the `.ag-original`
+backups remain next to the binaries, so you can reinstall and retry with
+`--force`.
 
 ## macOS-specific notes
 
@@ -188,9 +229,14 @@ while keeping Antigravity patched, which is why this isn't automatic.
   Gatekeeper doesn't additionally flag it as "damaged" on first launch
   after its outer seal no longer matches.
 - **The background re-patch mechanism is a launchd agent**, not
-  systemd — it watches `/Applications/Antigravity.app` (and
-  `~/Applications/Antigravity.app`) and also re-checks every 30
-  minutes.
+  systemd — it watches existing roots and their parent directories
+  (for example `/Applications`, `~/Applications`, and `~/.local/bin`)
+  so a late install in an existing location is picked up immediately,
+  and also re-checks every 30 minutes. launchd drops `WatchPaths`
+  entries that do not exist when the agent loads, and does not watch
+  recursively, so the timer remains the fallback for
+  `~/Applications/Antigravity.app` on a fresh account and for changes
+  deep inside an existing bundle.
 
 ## Windows-specific notes
 
@@ -204,12 +250,40 @@ while keeping Antigravity patched, which is why this isn't automatic.
 - **Running processes are stopped before patching**, since Windows
   (unlike Linux/macOS) locks an executable file while it's open —
   `language_server.exe`, `agy.exe`, and the main `Antigravity.exe` /
-  `Antigravity IDE.exe` processes are closed automatically first.
+  `Antigravity IDE.exe` processes are closed automatically first. It
+  first does a non-writing scan and only stops processes when something
+  actually needs patching, and only processes whose executable lives
+  under one of the roots being patched. Use `-NoKill` to skip this
+  entirely (a running file will then just fail to patch with a `WARN`).
 - **The background re-patch mechanism is a Scheduled Task** (not a
-  service), triggered at every logon and every 30 minutes.
+  service), triggered at every logon and every 30 minutes. If
+  `Register-ScheduledTask` is access-denied for your account (the
+  ScheduledTasks CIM provider is restricted on some hardened Windows 11
+  builds, even for a per-user task), the installer automatically falls
+  back to registering the identical task via `schtasks.exe /Create /XML`
+  instead, which uses a different, unrestricted API. `uninstall.ps1`
+  mirrors this with a `schtasks /Delete` fallback.
+- **The Antigravity CLI installs separately from the IDE**, at
+  `%LOCALAPPDATA%\agy\bin\agy.exe` rather than anywhere under
+  `%LOCALAPPDATA%\Programs` — confirmed on a real install, and searched
+  for explicitly alongside the IDE's `*ntigrav*` directory search.
 - If Antigravity is installed system-wide under `Program Files`
   instead of per-user, both the initial patch and the Scheduled Task
   need to run elevated (Run as Administrator) to write there.
+- **The three `.ps1` files must stay pure ASCII.** Windows 11's default
+  shell is Windows PowerShell 5.1, not the `pwsh` 7+ used to develop
+  and test this repo — and 5.1 decodes a script file with no byte-order
+  mark using the system ANSI code page, not UTF-8. A single em dash
+  byte-decoded that way becomes a "smart" right double quotation mark,
+  which PowerShell's tokenizer accepts as a legitimate string delimiter
+  — silently truncating whatever double-quoted string it landed in and
+  breaking the parse, but *only* under 5.1, never under `pwsh`, which
+  is exactly why this shipped once before anyone using the default
+  Windows shell hit it. CI now checks this on every push (`ascii-purity`
+  job) and runs the full test suite plus a real end-to-end
+  install/uninstall under the genuine Windows PowerShell 5.1 shell
+  (`windows-powershell-51` and `windows-install-smoke-test` jobs) —
+  not just `pwsh` on a Windows runner, which would have missed this.
 
 ## Output
 
@@ -230,9 +304,10 @@ the log file. Plain text beats getting that wrong.
 Both core patchers have real, automated test suites — not just manual
 spot-checks — covering fresh patches, idempotency, the backup-freshness
 behavior across a simulated Antigravity update, file-vs-directory
-roots, non-binary safety scoping, dry-run, restore, status, the macOS
-App Management/EPERM message, and the exact `codesign`/`xattr` call
-sequencing for `--resign`:
+roots, non-binary safety scoping, dry-run, restore (including recreating
+a deleted binary and refusing a stale backup), pause/resume control of
+the generated runner, status, the macOS App Management/EPERM message,
+and the exact `codesign`/`xattr` call sequencing for `--resign`:
 
 ```bash
 python3 -m unittest test_patch_core -v     # patch_core.py (Linux/macOS)
@@ -244,7 +319,7 @@ framework dependency. `.github/workflows/test.yml` runs both on real
 Linux, macOS *and Windows* GitHub-hosted runners on every push, plus a
 check that `install.sh`'s and `install.ps1`'s embedded copies of the
 core scripts haven't drifted from the standalone files they're kept in
-sync with.
+sync with, and that all four version strings agree.
 
 ## Risks, honestly
 
@@ -286,6 +361,15 @@ ever makes a network request of its own.
 - `test_patch_core.py` / `test-patch-core.ps1` — their test suites.
 - `uninstall.sh` / `uninstall.ps1` — remove the background
   service/task, optionally reverting the patch with `--restore`/`-Restore`.
-- `systemd/` — the three systemd user units (also embedded in
+- `ag-patch.service`, `ag-patch.path`, `ag-patch.timer` — the three
+  systemd user units, kept at the repo root (also embedded in
   `install.sh` directly; kept standalone here for readability).
 - `.github/workflows/test.yml` — CI across Linux, macOS and Windows.
+- `AGENTS.md` — contributor/agent instructions: scope, embedding rules,
+  verification commands, and style constraints.
+- `LICENSE` — GPL-3.0.
+- `.gitignore` — ignores Python bytecode caches.
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE).

@@ -1,0 +1,243 @@
+name: test
+
+# Runs the actual test suites on real runners for every OS this tool
+# targets — including real Windows (with the genuine ScheduledTasks
+# module) and real macOS (with genuine codesign/xattr/Gatekeeper),
+# neither of which can be fully exercised in a Linux-only dev sandbox.
+on:
+  push:
+  pull_request:
+
+jobs:
+  python-core:
+    name: patch_core.py tests
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        run: python3 -m unittest test_patch_core -v
+
+  powershell-core:
+    name: ag-patch-core.ps1 tests (pwsh 7+)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite
+        shell: pwsh
+        run: ./test-patch-core.ps1
+
+  windows-powershell-51:
+    # shell: pwsh above always runs PowerShell 7+, even on windows-latest.
+    # Windows 11 ships Windows PowerShell 5.1 as its *default* shell, and
+    # it decodes BOM-less script files differently (ANSI code page vs
+    # pwsh's UTF-8) -- exactly the kind of difference that has caused
+    # real failures here before. shell: powershell targets that real
+    # Windows PowerShell 5.1 specifically; this job is the one thing in
+    # this whole file that would have caught that bug class.
+    name: ag-patch-core.ps1 tests (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run test suite under the real default Windows shell
+        shell: powershell
+        run: .\test-patch-core.ps1
+
+  ascii-purity:
+    # install.ps1/uninstall.ps1/ag-patch-core.ps1 must stay pure ASCII:
+    # Windows PowerShell 5.1 decodes a BOM-less file using the system
+    # ANSI code page, so even one non-ASCII character (an em dash did
+    # this once) can become a smart quote or similar, which PowerShell's
+    # tokenizer accepts as a string delimiter -- silently truncating a
+    # string and breaking the parse, but only on 5.1, never on 7+.
+    name: PowerShell files are pure ASCII
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Byte-scan for non-ASCII characters
+        run: |
+          python3 - <<'PY'
+          import sys
+          files = ["install.ps1", "uninstall.ps1", "ag-patch-core.ps1"]
+          failed = False
+          for f in files:
+              data = open(f, "rb").read()
+              bad = [(i, b) for i, b in enumerate(data) if b > 0x7F]
+              if bad:
+                  failed = True
+                  print(f"FAIL: {f} has {len(bad)} non-ASCII byte(s), "
+                        f"first at offset {bad[0][0]} (0x{bad[0][1]:02x})")
+              else:
+                  print(f"OK: {f} is pure ASCII")
+          sys.exit(1 if failed else 0)
+          PY
+
+  windows-install-smoke-test:
+    # Runs the actual installer and uninstaller end-to-end under the
+    # real default Windows shell -- this exact combination (install.ps1
+    # run directly, not piped through irm | iex, under Windows
+    # PowerShell 5.1, with no Antigravity installed on the runner) is
+    # what surfaced every bug this tool has had on real Windows so far.
+    name: install.ps1 / uninstall.ps1 end-to-end (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run install.ps1
+        shell: powershell
+        run: |
+          .\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE" }
+      - name: roots.json must always exist and be valid JSON
+        shell: powershell
+        run: |
+          $rootsFile = "$env:LOCALAPPDATA\AGPatch\roots.json"
+          if (-not (Test-Path $rootsFile)) { throw "roots.json was not created" }
+          $parsed = Get-Content -Raw $rootsFile | ConvertFrom-Json
+          Write-Host "roots.json is valid JSON: $(Get-Content -Raw $rootsFile)"
+      - name: Scheduled Task was registered (either path)
+        shell: powershell
+        run: |
+          schtasks /Query /TN AGPatch /FO LIST
+          if ($LASTEXITCODE -ne 0) { throw "AGPatch task was not registered" }
+      - name: Run the generated runner by hand (-Status, -DryRun)
+        shell: powershell
+        run: |
+          & "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1" -Status
+          & "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1" -DryRun
+      - name: Pause/resume controls the generated runner
+        shell: powershell
+        run: |
+          $runner = "$env:LOCALAPPDATA\AGPatch\ag-patch-run.ps1"
+          $pause = "$env:LOCALAPPDATA\AGPatch\paused"
+          $agyDir = Join-Path $env:LOCALAPPDATA "agy\bin"
+          New-Item -ItemType Directory -Force -Path $agyDir | Out-Null
+          $fake = Join-Path $agyDir "agy.exe"
+          $bytes = [byte[]]([byte[]](0x4D, 0x5A) + ([byte[]](,0x00 * 50)) + [System.Text.Encoding]::ASCII.GetBytes("ineligible") + ([byte[]](,0x00 * 20)))
+          [System.IO.File]::WriteAllBytes($fake, $bytes)
+
+          & $runner -Pause
+          if ($LASTEXITCODE -ne 0) { throw "runner -Pause exited $LASTEXITCODE" }
+          if (-not (Test-Path $pause)) { throw "pause marker was not created" }
+
+          & $runner
+          if ($LASTEXITCODE -ne 0) { throw "paused runner exited $LASTEXITCODE" }
+          $text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString(
+            [System.IO.File]::ReadAllBytes($fake))
+          if ($text.Contains("inexigible")) { throw "a paused run patched the binary" }
+
+          & $runner -Status
+          & $runner -Resume
+          if ($LASTEXITCODE -ne 0) { throw "runner -Resume exited $LASTEXITCODE" }
+          if (Test-Path $pause) { throw "pause marker was not removed" }
+          $text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString(
+            [System.IO.File]::ReadAllBytes($fake))
+          if (-not $text.Contains("inexigible")) { throw "resume did not patch the binary" }
+          Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA "agy")
+      - name: Run uninstall.ps1
+        shell: powershell
+        run: .\uninstall.ps1
+      - name: Scheduled Task and install dir are gone
+        shell: powershell
+        run: |
+          schtasks /Query /TN AGPatch 2>$null
+          if ($LASTEXITCODE -eq 0) { throw "AGPatch task still exists after uninstall" }
+          if (Test-Path "$env:LOCALAPPDATA\AGPatch") { throw "AGPatch install dir still exists after uninstall" }
+
+  lint-shell:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck install.sh
+          shellcheck uninstall.sh
+
+  parse-powershell:
+    name: PowerShell parser check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse install.ps1 / uninstall.ps1 / ag-patch-core.ps1
+        shell: pwsh
+        run: |
+          $files = @("install.ps1", "uninstall.ps1", "ag-patch-core.ps1")
+          $failed = $false
+          foreach ($f in $files) {
+            $errors = $null
+            $tokens = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $failed = $true
+              Write-Host "::error file=$f::Parse errors found"
+              $errors | ForEach-Object { Write-Host "  Line $($_.Extent.StartLineNumber): $($_.Message)" }
+            } else {
+              Write-Host "OK: $f"
+            }
+          }
+          if ($failed) { exit 1 }
+
+  embedded-copies-in-sync:
+    name: embedded copies match their standalone source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: patch_core.py embedded in install.sh
+        run: |
+          python3 - <<'PY'
+          content = open('install.sh').read()
+          start_marker = "cat > \"$INSTALL_DIR/patch_core.py\" <<'PATCH_CORE_PY_EOF'\n"
+          end_marker = "\nPATCH_CORE_PY_EOF\n"
+          start = content.index(start_marker) + len(start_marker)
+          end = content.index(end_marker, start)
+          embedded = content[start:end]
+          standalone = open('patch_core.py').read()
+          assert embedded == standalone, "install.sh's embedded patch_core.py has drifted from the standalone file"
+          print("OK: embedded copy matches patch_core.py")
+          PY
+      - name: ag-patch-core.ps1 embedded in install.ps1
+        run: |
+          python3 - <<'PY'
+          content = open('install.ps1').read()
+          start_marker = "$PatcherScript = @'\n"
+          end_marker = "\n'@\n"
+          start = content.index(start_marker) + len(start_marker)
+          end = content.index(end_marker, start)
+          embedded = content[start:end]
+          standalone = open('ag-patch-core.ps1').read().rstrip('\n')
+          assert embedded == standalone, "install.ps1's embedded ag-patch-core.ps1 has drifted from the standalone file"
+          print("OK: embedded copy matches ag-patch-core.ps1")
+          PY
+      - name: version strings agree across standalone and embedded files
+        run: |
+          python3 - <<'PY'
+          import re
+
+          py_re = re.compile(r'^VERSION = "([^"]+)"', re.MULTILINE)
+          ps_re = re.compile(r'^\$AgPatchVersion = "([^"]+)"', re.MULTILINE)
+          versions = set()
+          for path, pattern in (
+              ('patch_core.py', py_re),
+              ('install.sh', py_re),
+              ('ag-patch-core.ps1', ps_re),
+              ('install.ps1', ps_re),
+          ):
+              found = pattern.findall(open(path).read())
+              assert found, f"no version string found in {path}"
+              versions.update(found)
+              print(f"{path}: {', '.join(sorted(set(found)))}")
+          assert len(versions) == 1, f"version strings disagree: {sorted(versions)}"
+          print(f"OK: all version strings agree on {versions.pop()}")
+          PY
