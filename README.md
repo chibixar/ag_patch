@@ -89,7 +89,8 @@ requires re-running the installer:
 renamed the field; it also emits a `WARN` when that happens), with
 whether a backup exists, and touches nothing. `--status` and
 `--dry-run` never write; only the plain, flag-less run and `--restore`
-do.
+do. `--restore` ignores `--dry-run` (it always restores), so pass
+`--restore` alone when you mean to revert files.
 
 `--pause`/`-Pause` stops the background service, timer, or Scheduled
 Task from applying new patches; `--status`, `--restore`, and
@@ -160,8 +161,10 @@ in that case it logs a `WARN` and restores nothing unless you add
 `--force`/`-Force`. Restore exits nonzero when any file was refused or
 failed, so uninstallers no longer report an incomplete restore as a
 success. A binary that was deleted after patching is recreated from its
-backup, since there is nothing newer to clobber. The built-in command above does this
-automatically:
+backup, since there is nothing newer to clobber. Restore is idempotent:
+running it twice, or restoring after copying the backup over the binary
+by hand, succeeds with `already restored` instead of refusing. The
+built-in command above does this automatically:
 
 ```bash
 ~/.local/bin/ag-patch-run.sh --restore

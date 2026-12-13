@@ -67,9 +67,20 @@ Notes:
   `.ag-original`, `.ag-patch.tmp`, `.ag-restore.tmp`, and `.ag-patched`.
 - Restore must refuse to overwrite a binary that changed after patching
   (exit code `3` when any file is refused or fails). A missing target is
-  safe to recreate from its backup.
+  safe to recreate from its backup. Restore must be idempotent: a repeat
+  restore, or one after the backup was copied over the target by hand,
+  succeeds (`already restored`) instead of being refused. `uninstall.sh`
+  and `uninstall.ps1` must exit with the restore status so a caller can
+  tell an incomplete restore from success.
 - Restore should stream the backup and preserve the target's mode,
   ownership, and POSIX xattrs when the target still exists.
+- Explicit backup/temp/sidecar paths must never be patch targets, and a
+  root that is a symlink to a directory must be traversed, not treated
+  as a single file. A symlinked backup must restore its own target.
+- The macOS launchd agent must never `WatchPaths` the install dir or
+  anything under it (the runner writes its log and pause marker there),
+  or every run retriggers the watcher. Windows must disable/stop the
+  scheduled task before restoring.
 - `--pause` / `-Pause` creates `<install dir>/paused`; background and
   plain runs skip while it exists. `--status`, `--restore`, and
   `--dry-run` still work. `--resume` / `-Resume` removes the marker and

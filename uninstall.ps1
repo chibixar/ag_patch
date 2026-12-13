@@ -13,7 +13,9 @@ $InstallDir = Join-Path $env:LOCALAPPDATA "AGPatch"
 $RunnerPath = Join-Path $InstallDir "ag-patch-run.ps1"
 
 # Disable the Scheduled Task FIRST: a run that fires during the restore
-# below would otherwise re-patch the files we just reverted.
+# below would otherwise re-patch the files we just reverted. Stop a running
+# instance too; Unregister-ScheduledTask does not terminate one.
+Stop-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false
 if (Get-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue) {
     # Still present: either the cmdlet path is access-denied on this
@@ -56,3 +58,7 @@ if ($Restore) {
 } else {
     Write-Host "ag_patch removed. Patched binaries were left as-is. Re-run with -Restore to revert them."
 }
+
+# Propagate the restore outcome: 3 when any file was refused or failed, 0
+# otherwise. Callers must be able to tell an incomplete restore from success.
+exit $RestoreExit

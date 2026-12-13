@@ -185,6 +185,54 @@ class TestSymlinkCycles(TempDirCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"),
                      "install.sh integration test uses the Linux path on purpose")
+class TestCandidateIteration(TempDirCase):
+    def test_explicit_backup_root_is_not_patched(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        backup = path + ".ag-original"
+        original = read_bytes(backup)
+
+        self.assertEqual(patch_core.walk_patch(backup, do_resign=False, dry_run=False), 0)
+        self.assertEqual(read_bytes(backup), original)  # still contains the needle
+
+    def test_explicit_temp_root_is_not_patched(self):
+        tmp = self.write("agy.ag-patch.tmp", make_elf(b"ineligible"))
+        original = read_bytes(tmp)
+
+        self.assertEqual(patch_core.walk_patch(tmp, do_resign=False, dry_run=False), 0)
+        self.assertEqual(read_bytes(tmp), original)
+
+    def test_symlinked_directory_root_is_traversed(self):
+        real = os.path.join(self.tmp, "real")
+        path = self.write("real/agy", make_elf(b"ineligible"))
+        link = os.path.join(self.tmp, "link")
+        try:
+            os.symlink(real, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        self.assertEqual(patch_core.walk_patch(link, do_resign=False, dry_run=False), 1)
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
+    def test_symlinked_backup_restores_correct_target(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+
+        backup = path + ".ag-original"
+        stored = os.path.join(self.tmp, "stored-copy")
+        try:
+            os.replace(backup, stored)
+            os.symlink(stored, backup)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        os.remove(path)
+        report = patch_core.walk_restore_report(self.tmp)
+        self.assertEqual(report[patch_core.RESTORE_RESTORED], 1)
+        self.assertEqual(read_bytes(path), original)
+
+
 class TestInstallLateDiscovery(TempDirCase):
     def test_install_with_nothing_then_created_later_is_patched(self):
         repo = os.path.dirname(os.path.abspath(__file__))
@@ -289,6 +337,49 @@ class TestInstallLateDiscovery(TempDirCase):
         self.assertIn(patch_core.REPLACEMENT, read_bytes(late_bin))
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "uninstall.sh integration test uses the Linux path on purpose")
+class TestUninstallRestoreExit(TempDirCase):
+    def _run_uninstall(self, runner_body):
+        repo = os.path.dirname(os.path.abspath(__file__))
+        home = os.path.join(self.tmp, "home")
+        bin_dir = os.path.join(home, ".local", "bin")
+        os.makedirs(bin_dir)
+        os.makedirs(os.path.join(home, ".local", "share", "ag_patch"))
+
+        runner = os.path.join(bin_dir, "ag-patch-run.sh")
+        with open(runner, "w") as fh:
+            fh.write(runner_body)
+        os.chmod(runner, 0o755)
+
+        # Shadow systemctl so uninstall.sh takes its normal Linux branch
+        # without touching the real user session.
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        stub = os.path.join(fakebin, "systemctl")
+        with open(stub, "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        os.chmod(stub, 0o755)
+
+        env = dict(os.environ)
+        env["HOME"] = home
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        return subprocess.run(
+            ["bash", os.path.join(repo, "uninstall.sh"), "--restore"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+        )
+
+    def test_refused_restore_exit_code_is_propagated(self):
+        result = self._run_uninstall("#!/usr/bin/env bash\nexit 3\n")
+        output = result.stdout.decode("utf-8", "replace")
+        self.assertEqual(result.returncode, 3, output)
+        self.assertIn("not restored", output)
+
+    def test_successful_restore_exits_zero(self):
+        result = self._run_uninstall("#!/usr/bin/env bash\nexit 0\n")
+        self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
+
+
 class TestDryRun(TempDirCase):
     def test_dry_run_reports_but_does_not_modify(self):
         path = self.write("agy", make_elf(b"ineligible"))
@@ -338,6 +429,49 @@ class TestRestore(TempDirCase):
         self.assertEqual(read_bytes(path), original)
         self.assertTrue(stat.S_IMODE(os.stat(path).st_mode) & stat.S_IXUSR)
         self.assertFalse(os.path.exists(path + ".ag-patched"))
+
+    def test_second_restore_is_idempotent_not_refused(self):
+        path = self.write("agy", make_elf(b"ineligible_tiers"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(read_bytes(path), original)
+
+        # A restore leaves the original (needle-containing) bytes behind and
+        # removes the sidecar, which must not look like a stale-backup case.
+        report = patch_core.walk_restore_report(self.tmp)
+        self.assertEqual(report[patch_core.RESTORE_REFUSED], 0)
+        self.assertEqual(report[patch_core.RESTORE_RESTORED], 1)
+        self.assertEqual(read_bytes(path), original)
+
+        code, _out, err = run_main(["--restore", self.tmp])
+        self.assertEqual(code, 0, err)
+
+    def test_restore_after_manual_backup_copy_is_not_refused(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+
+        # The README's manual recovery: copy the backup over the target.
+        shutil.copyfile(path + ".ag-original", path)
+        self.assertTrue(os.path.exists(path + ".ag-patched"))
+
+        code, out, err = run_main(["--restore", self.tmp])
+        self.assertEqual(code, 0, err)
+        self.assertIn("already restored", out)
+        self.assertEqual(read_bytes(path), original)
+        self.assertFalse(os.path.exists(path + ".ag-patched"))
+
+    def test_recreate_deleted_binary_then_restore_again(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        os.remove(path)
+
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(read_bytes(path), original)
 
 
 class TestStaleBackupRestore(TempDirCase):

@@ -74,3 +74,7 @@ if [ "$RESTORE" = "1" ]; then
 else
   echo "Patched binaries were left as-is. Re-run with --restore to revert them."
 fi
+
+# Propagate the restore outcome: 3 when any file was refused or failed, 0
+# otherwise. Callers must be able to tell an incomplete restore from success.
+exit "$RESTORE_STATUS"

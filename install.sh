@@ -272,21 +272,32 @@ def iter_candidate_files(root: str, include_backups: bool = False):
     recreate the original binary. Existing targets are yielded normally,
     once.
     """
-    if os.path.isfile(root) or os.path.islink(root):
-        real = os.path.realpath(root)
-        if include_backups and real.endswith(".ag-original"):
-            yield real[:-len(".ag-original")]
+    real_root = os.path.realpath(root)
+    if os.path.isdir(real_root):
+        # A root that is itself a symlink to a directory (e.g. a symlinked
+        # .app bundle or AG_DIRS entry) must be traversed like a real
+        # directory, not yielded as a single "file".
+        walk_root = real_root
+    elif os.path.isfile(real_root) or os.path.islink(root):
+        if include_backups and os.path.basename(root).endswith(".ag-original"):
+            # Strip the suffix from the path the caller gave us before
+            # resolving: resolving a symlinked backup first would lose the
+            # suffix and compute a garbage target.
+            yield os.path.realpath(root[:-len(".ag-original")])
             return
-        yield real
+        if os.path.basename(root).endswith(SKIP_SUFFIXES):
+            # An explicit backup/temp/sidecar root is not a patch target.
+            return
+        yield real_root
         return
-    if not os.path.isdir(root):
+    else:
         return
     # followlinks=True is intentional (Antigravity installs can live behind
     # symlinks), but without tracking directory identity a symlink cycle
     # makes os.walk recurse forever. (dev, ino) identifies a directory even
     # when reached through a different path.
     visited = set()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+    for dirpath, dirnames, filenames in os.walk(walk_root, followlinks=True):
         try:
             st = os.stat(dirpath)
         except OSError:
@@ -300,7 +311,11 @@ def iter_candidate_files(root: str, include_backups: bool = False):
         for name in filenames:
             if name.endswith(".ag-original"):
                 if include_backups:
-                    target = os.path.realpath(os.path.join(dirpath, name))[:-len(".ag-original")]
+                    # Strip the suffix from the sibling name, then resolve the
+                    # target. Resolving the backup itself first is wrong when
+                    # the backup is a symlink, because its resolved name is not
+                    # guaranteed to end in .ag-original.
+                    target = os.path.realpath(os.path.join(dirpath, name[:-len(".ag-original")]))
                     if not os.path.exists(target):
                         yield target
                 continue
@@ -456,6 +471,19 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _same_file_bytes(a: str, b: str) -> bool:
+    # Only consulted on the "would refuse" path. A repeat restore (or a
+    # restore after the README's manual `cp backup target`) leaves the target
+    # byte-identical to its backup, which is already the desired state and
+    # must not be reported as a stale-backup refusal.
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        return _sha256_file(a) == _sha256_file(b)
+    except OSError:
+        return False
+
+
 def _file_contains(path: str, needle: bytes) -> bool:
     # Streaming search used only for the legacy (no-sidecar) restore check,
     # so this never loads a whole binary into memory.
@@ -496,13 +524,28 @@ def restore_one_with_status(path: str, force: bool = False) -> str:
             except OSError:
                 actual = ""
             if not expected or actual != expected:
+                if _same_file_bytes(path, backup):
+                    # Already in the restored state (a repeat restore, or the
+                    # backup was copied over the target manually). Succeed
+                    # instead of warning about a "changed" file.
+                    try:
+                        os.remove(marker)
+                    except OSError:
+                        pass
+                    _log("INFO", f"already restored: {path}")
+                    return RESTORE_RESTORED
                 _log("WARN", f"refusing to restore: {path}: current file changed "
                               "since it was patched (use --force to override)", sys.stderr)
                 return RESTORE_REFUSED
         elif _file_contains(path, NEEDLE):
             # Legacy installs have no sidecar. If the current binary still
             # contains the original needle, it is an unpatched (newer)
-            # vendor build, so the sibling backup is stale.
+            # vendor build, so the sibling backup is stale -- unless it is
+            # byte-identical to the backup, which means it was already
+            # restored from it.
+            if _same_file_bytes(path, backup):
+                _log("INFO", f"already restored: {path}")
+                return RESTORE_RESTORED
             _log("WARN", f"refusing to restore: {path}: backup looks stale "
                           "(current file is unpatched; use --force to override)", sys.stderr)
             return RESTORE_REFUSED
@@ -911,21 +954,32 @@ if [ "$OS" = "Darwin" ]; then
   # /Applications/Antigravity.app appearing) without waiting for the timer.
   # The timer remains the fallback for deeper changes and for directories
   # that do not exist yet (e.g. ~/Applications on a fresh account).
+  #
+  # Never watch the install dir or anything under it: the runner appends to
+  # ag-patch.log and rewrites the paused marker there, so watching those
+  # paths (possible via AG_DIRS) would retrigger launchd on every run.
+  is_install_path() {
+    case "$1" in
+      "$INSTALL_DIR"|"$INSTALL_DIR"/*) return 0 ;;
+    esac
+    return 1
+  }
+
   WATCH_PATHS=()
   if [ ${#DEFAULT_ROOTS[@]} -gt 0 ]; then
     for r in "${DEFAULT_ROOTS[@]}"; do
-      if [ -e "$r" ]; then
+      if [ -e "$r" ] && ! is_install_path "$r"; then
         WATCH_PATHS+=("$r")
       fi
       parent="$(dirname "$r")"
-      if [ -d "$parent" ]; then
+      if [ -d "$parent" ] && ! is_install_path "$parent"; then
         WATCH_PATHS+=("$parent")
       fi
     done
   fi
   if [ ${#CLI_DIRS[@]} -gt 0 ]; then
     for d in "${CLI_DIRS[@]}"; do
-      if [ -d "$d" ]; then
+      if [ -d "$d" ] && ! is_install_path "$d"; then
         WATCH_PATHS+=("$d")
       fi
     done

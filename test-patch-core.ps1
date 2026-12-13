@@ -201,6 +201,47 @@ Assert-True $text.Contains("v1") "force restore: original v1 restored"
 Assert-True (-not (Test-Path "$file.ag-patched")) "force restore: sidecar removed"
 Remove-Item -Recurse -Force $dir
 
+# --- A second restore is idempotent, not a stale-backup refusal ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+$original = [System.IO.File]::ReadAllBytes($file)
+Invoke-Core -RootPath $dir | Out-Null
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "restored original") "repeat restore: first restore succeeds"
+Assert-Equal 0 $LASTEXITCODE "repeat restore: first restore exits 0"
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "already restored") "repeat restore: repeat is an idempotent success"
+Assert-Equal 0 $LASTEXITCODE "repeat restore: repeat exits 0, not 3"
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, [System.IO.File]::ReadAllBytes($file))) "repeat restore: file still matches original"
+Assert-True (-not (Test-Path "$file.ag-patched")) "repeat restore: sidecar remains absent"
+Remove-Item -Recurse -Force $dir
+
+# --- Restore after a manual backup copy is not refused ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+$original = [System.IO.File]::ReadAllBytes($file)
+Invoke-Core -RootPath $dir | Out-Null
+Copy-Item -Force "$file.ag-original" $file
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "already restored") "manual restore: already-restored file is recognized"
+Assert-Equal 0 $LASTEXITCODE "manual restore: exits 0, not 3"
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, [System.IO.File]::ReadAllBytes($file))) "manual restore: file matches original"
+Assert-True (-not (Test-Path "$file.ag-patched")) "manual restore: sidecar removed"
+Remove-Item -Recurse -Force $dir
+
+# --- An explicit backup file root is never patched ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible"
+Invoke-Core -RootPath $dir | Out-Null
+$backup = "$file.ag-original"
+$backupBefore = [System.IO.File]::ReadAllBytes($backup)
+Invoke-Core -RootPath $backup | Out-Null
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($backupBefore, [System.IO.File]::ReadAllBytes($backup))) "file-root: explicit backup is not patched"
+Remove-Item -Recurse -Force $dir
+
 # --- Status: reports UNPATCHED / PATCHED correctly, modifies nothing ---
 $dir = New-ScratchDir
 $file = Join-Path $dir "agy.exe"

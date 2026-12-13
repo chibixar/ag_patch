@@ -168,7 +168,10 @@ function Move-IntoPlace {
     try {
         [System.IO.File]::Replace($Source, $Destination, $null)
     } catch {
-        Move-Item -Force -Path $Source -Destination $Destination
+        # -ErrorAction Stop matters: Move-Item failures are non-terminating by
+        # default, which would let the caller log a successful patch/restore
+        # even though the destination was never updated.
+        Move-Item -Force -ErrorAction Stop -Path $Source -Destination $Destination
     }
 }
 
@@ -185,6 +188,22 @@ function Get-FileSha256 {
     } finally {
         $stream.Dispose()
         $sha.Dispose()
+    }
+}
+
+function Test-SameFileBytes {
+    # Only consulted on the "would refuse" path. A repeat restore (or one
+    # after a manual Copy-Item of the backup over the target) leaves the
+    # target byte-identical to its backup, which is already the desired
+    # state and must not be reported as a stale-backup refusal.
+    param([string]$A, [string]$B)
+    try {
+        if ((Get-Item -LiteralPath $A).Length -ne (Get-Item -LiteralPath $B).Length) {
+            return $false
+        }
+        return (Get-FileSha256 $A) -eq (Get-FileSha256 $B)
+    } catch {
+        return $false
     }
 }
 
@@ -214,6 +233,11 @@ function Get-CandidateFiles {
         if ($IncludeBackups -and $item.Name.EndsWith(".ag-original")) {
             $target = $item.FullName.Substring(0, $item.FullName.Length - ".ag-original".Length)
             return @($target)
+        }
+        if ($item.Name.EndsWith(".ag-original") -or $item.Name.EndsWith(".ag-patch.tmp") -or
+            $item.Name.EndsWith(".ag-restore.tmp") -or $item.Name.EndsWith(".ag-patched")) {
+            # An explicit backup/temp/sidecar root is not a patch target.
+            return @()
         }
         return @($item.FullName)
     }
@@ -300,14 +324,28 @@ function Invoke-RestoreFile {
             $actual = ""
             try { $actual = Get-FileSha256 $Path } catch {}
             if (-not $expected -or $actual -ne $expected) {
+                if (Test-SameFileBytes $Path $backup) {
+                    # Already restored (repeat restore, or the backup was
+                    # copied over the target manually). Succeed rather than
+                    # warning about a "changed" file.
+                    Remove-Item -Force -ErrorAction SilentlyContinue $marker
+                    Write-Log "INFO" "already restored: $Path"
+                    return "restored"
+                }
                 Write-Log "WARN" "refusing to restore: $Path`: current file changed since it was patched (use -Force to override)"
                 return "refused"
             }
         } else {
             # Legacy install without a sidecar: a current binary that still
-            # contains the original needle is an unpatched (newer) build.
+            # contains the original needle is an unpatched (newer) build --
+            # unless it is byte-identical to the backup, which means it was
+            # already restored from it.
             try { $bytes = [System.IO.File]::ReadAllBytes($Path) } catch { $bytes = $null }
             if ($bytes -and (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes)) {
+                if (Test-SameFileBytes $Path $backup) {
+                    Write-Log "INFO" "already restored: $Path"
+                    return "restored"
+                }
                 Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
                 return "refused"
             }
@@ -403,18 +441,28 @@ if ($Status) {
 }
 
 if ($Restore) {
-    Stop-AntigravityProcesses -Roots $Roots -NoKill:$NoKill
-    Start-Sleep -Milliseconds 500
+    $restoreTargets = @()
+    foreach ($root in $Roots) {
+        $restoreTargets += @(Get-CandidateFiles -Root $root -IncludeBackups)
+    }
+    # Only stop running processes when there is actually something to revert.
+    # A no-op restore must not kill the user's running Antigravity.
+    $anyBackup = $false
+    foreach ($f in $restoreTargets) {
+        if (Test-Path "$f.ag-original") { $anyBackup = $true; break }
+    }
+    if ($anyBackup) {
+        Stop-AntigravityProcesses -Roots $Roots -NoKill:$NoKill
+        Start-Sleep -Milliseconds 500
+    }
     $restoredCount = 0
     $refusedCount = 0
     $errorCount = 0
-    foreach ($root in $Roots) {
-        foreach ($f in (Get-CandidateFiles -Root $root -IncludeBackups)) {
-            switch (Invoke-RestoreFile -Path $f -Force:$Force) {
-                "restored" { $restoredCount++ }
-                "refused"  { $refusedCount++ }
-                "error"    { $errorCount++ }
-            }
+    foreach ($f in $restoreTargets) {
+        switch (Invoke-RestoreFile -Path $f -Force:$Force) {
+            "restored" { $restoredCount++ }
+            "refused"  { $refusedCount++ }
+            "error"    { $errorCount++ }
         }
     }
     $elapsedSec = [math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
