@@ -170,8 +170,13 @@ failed, so uninstallers no longer report an incomplete restore as a
 success. A binary that was deleted after patching is recreated from its
 backup, since there is nothing newer to clobber. Restore is idempotent:
 running it twice, or restoring after copying the backup over the binary
-by hand, succeeds with `already restored` instead of refusing. The
-built-in command above does this automatically:
+by hand, succeeds with `already restored` instead of refusing. If a
+binary predates the sidecar (only its `.ag-original` backup exists),
+restore still accepts it when the file is already patched or when its
+backup matches the current bytes; a legacy backup whose current file
+looks like neither the patch nor the backup is refused the same way
+(`use --force` to override) rather than overwriting a newer vendor
+build. The built-in command above does this automatically:
 
 ```bash
 ~/.local/bin/ag-patch-run.sh --restore

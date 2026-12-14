@@ -59,7 +59,7 @@ if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
@@ -209,7 +209,7 @@ def _explain_write_error(path: str, e: OSError) -> str:
     return f"write failed, file may be running: {e}"
 
 
-def iter_candidate_files(root: str, include_backups: bool = False):
+def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
     """Yield every real (symlink-resolved) path under `root`, whether
     `root` is a single file (e.g. a CLI binary passed directly) or a
     directory to recurse into. Backup/temp files are never yielded.
@@ -218,26 +218,43 @@ def iter_candidate_files(root: str, include_backups: bool = False):
     has been deleted is yielded as that target path, so restore can
     recreate the original binary. Existing targets are yielded normally,
     once.
+
+    `seen`, when given, is a set of already-yielded paths shared across
+    calls so overlapping roots (a directory plus a file inside it, or two
+    aliases) do not process the same file twice.
     """
+    def claim(path):
+        if seen is None:
+            return True
+        if path in seen:
+            return False
+        seen.add(path)
+        return True
+
     real_root = os.path.realpath(root)
     if os.path.isdir(real_root):
         # A root that is itself a symlink to a directory (e.g. a symlinked
         # .app bundle or AG_DIRS entry) must be traversed like a real
         # directory, not yielded as a single "file".
         walk_root = real_root
-    elif os.path.isfile(real_root) or os.path.islink(root):
+    elif os.path.isfile(real_root):
         if include_backups and os.path.basename(root).endswith(".ag-original"):
             # Strip the suffix from the path the caller gave us before
             # resolving: resolving a symlinked backup first would lose the
             # suffix and compute a garbage target.
-            yield os.path.realpath(root[:-len(".ag-original")])
+            target = os.path.realpath(root[:-len(".ag-original")])
+            if claim(target):
+                yield target
             return
         if os.path.basename(root).endswith(SKIP_SUFFIXES):
             # An explicit backup/temp/sidecar root is not a patch target.
             return
-        yield real_root
+        if claim(real_root):
+            yield real_root
         return
     else:
+        # Nonexistent, dangling-symlink, FIFO, device, etc. Reading a FIFO
+        # would block forever, so only regular files ever get this far.
         return
     # followlinks=True is intentional (Antigravity installs can live behind
     # symlinks), but without tracking directory identity a symlink cycle
@@ -263,12 +280,14 @@ def iter_candidate_files(root: str, include_backups: bool = False):
                     # the backup is a symlink, because its resolved name is not
                     # guaranteed to end in .ag-original.
                     target = os.path.realpath(os.path.join(dirpath, name[:-len(".ag-original")]))
-                    if not os.path.exists(target):
+                    if not os.path.exists(target) and claim(target):
                         yield target
                 continue
             if name.endswith(SKIP_SUFFIXES):
                 continue
-            yield os.path.realpath(os.path.join(dirpath, name))
+            path = os.path.realpath(os.path.join(dirpath, name))
+            if claim(path):
+                yield path
 
 
 _COPY_CHUNK = 4 * 1024 * 1024
@@ -488,17 +507,25 @@ def restore_one_with_status(path: str, force: bool = False) -> str:
                 _log("WARN", f"refusing to restore: {path}: current file changed "
                               "since it was patched (use --force to override)", sys.stderr)
                 return RESTORE_REFUSED
+        elif _same_file_bytes(path, backup):
+            # Already in the restored state (a repeat restore, or the backup
+            # was copied over the target manually). Succeed instead of
+            # warning about a "changed" file.
+            _log("INFO", f"already restored: {path}")
+            return RESTORE_RESTORED
         elif _file_contains(path, NEEDLE):
             # Legacy installs have no sidecar. If the current binary still
             # contains the original needle, it is an unpatched (newer)
-            # vendor build, so the sibling backup is stale -- unless it is
-            # byte-identical to the backup, which means it was already
-            # restored from it.
-            if _same_file_bytes(path, backup):
-                _log("INFO", f"already restored: {path}")
-                return RESTORE_RESTORED
+            # vendor build, so the sibling backup is stale.
             _log("WARN", f"refusing to restore: {path}: backup looks stale "
                           "(current file is unpatched; use --force to override)", sys.stderr)
+            return RESTORE_REFUSED
+        elif not _file_contains(path, REPLACEMENT):
+            # Neither our patched field nor the original: the vendor may
+            # have renamed it, or this is some unrelated binary sharing a
+            # name with the backup. Do not clobber it without --force.
+            _log("WARN", f"refusing to restore: {path}: current file does not "
+                          "look patched (use --force to override)", sys.stderr)
             return RESTORE_REFUSED
 
     try:
@@ -582,28 +609,29 @@ def status_one(path: str):
     }
 
 
-def walk_patch(root: str, do_resign: bool, dry_run: bool) -> int:
-    return sum(1 for p in iter_candidate_files(root) if patch_one(p, do_resign, dry_run))
+def walk_patch(root: str, do_resign: bool, dry_run: bool, seen=None) -> int:
+    return sum(1 for p in iter_candidate_files(root, seen=seen)
+               if patch_one(p, do_resign, dry_run))
 
 
-def walk_restore_report(root: str, force: bool = False) -> dict:
+def walk_restore_report(root: str, force: bool = False, seen=None) -> dict:
     report = {
         RESTORE_RESTORED: 0,
         RESTORE_REFUSED: 0,
         RESTORE_NONE: 0,
         RESTORE_ERROR: 0,
     }
-    for path in iter_candidate_files(root, include_backups=True):
+    for path in iter_candidate_files(root, include_backups=True, seen=seen):
         report[restore_one_with_status(path, force)] += 1
     return report
 
 
-def walk_restore(root: str, force: bool = False) -> int:
-    return walk_restore_report(root, force)[RESTORE_RESTORED]
+def walk_restore(root: str, force: bool = False, seen=None) -> int:
+    return walk_restore_report(root, force, seen)[RESTORE_RESTORED]
 
 
-def walk_status(root: str, out: list) -> None:
-    for p in iter_candidate_files(root):
+def walk_status(root: str, out: list, seen=None) -> None:
+    for p in iter_candidate_files(root, seen=seen):
         s = status_one(p)
         if s:
             out.append(s)
@@ -674,8 +702,9 @@ def main(argv):
 
     if args.status:
         statuses = []
+        seen = set()
         for root in args.roots:
-            walk_status(root, statuses)
+            walk_status(root, statuses, seen=seen)
         for s in statuses:
             backup_note = "(backup present)" if s["backup"] else "(no backup)"
             _log("INFO", f"{s['state']:<9} {backup_note:<17} {s['path']}")
@@ -697,8 +726,9 @@ def main(argv):
             RESTORE_NONE: 0,
             RESTORE_ERROR: 0,
         }
+        seen = set()
         for root in args.roots:
-            partial = walk_restore_report(root, args.force)
+            partial = walk_restore_report(root, args.force, seen=seen)
             for key in report:
                 report[key] += partial[key]
         elapsed = time.monotonic() - start
@@ -714,8 +744,9 @@ def main(argv):
         return 0
 
     total = 0
+    seen = set()
     for root in args.roots:
-        total += walk_patch(root, args.resign, args.dry_run)
+        total += walk_patch(root, args.resign, args.dry_run, seen=seen)
     elapsed = time.monotonic() - start
 
     verb = "would patch" if args.dry_run else "patched"

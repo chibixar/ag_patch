@@ -43,13 +43,14 @@ else
 fi
 
 RESTORE_STATUS=0
+RUNNER="$HOME/.local/bin/ag-patch-run.sh"
 if [ "$RESTORE" = "1" ]; then
-  if [ -x "$HOME/.local/bin/ag-patch-run.sh" ]; then
+  if [ -f "$RUNNER" ]; then
     echo "Restoring original binaries..."
     if [ "$FORCE" = "1" ]; then
-      "$HOME/.local/bin/ag-patch-run.sh" --restore --force
+      bash "$RUNNER" --restore --force
     else
-      "$HOME/.local/bin/ag-patch-run.sh" --restore
+      bash "$RUNNER" --restore
     fi
     RESTORE_STATUS=$?
     echo
@@ -59,7 +60,7 @@ if [ "$RESTORE" = "1" ]; then
   fi
 fi
 
-rm -f "$HOME/.local/bin/ag-patch-run.sh"
+rm -f "$RUNNER"
 rm -rf "$HOME/.local/share/ag_patch"
 
 echo "ag_patch scripts and background service removed."

@@ -41,7 +41,7 @@ param(
     [switch]$Version
 )
 
-$AgPatchVersion = "2.2.0"
+$AgPatchVersion = "2.2.1"
 if ($Version) {
     Write-Host "ag_patch $AgPatchVersion"
     exit 0
@@ -74,9 +74,9 @@ function Stop-AntigravityProcesses {
     $dirPrefixes = @()
     $exactFiles = @()
     foreach ($r in $Roots) {
-        if ([string]::IsNullOrWhiteSpace($r) -or -not (Test-Path $r)) { continue }
+        if ([string]::IsNullOrWhiteSpace($r) -or -not (Test-Path -LiteralPath $r)) { continue }
         $full = [System.IO.Path]::GetFullPath($r)
-        if (Test-Path $r -PathType Container) {
+        if (Test-Path -LiteralPath $r -PathType Container) {
             $dirPrefixes += $full.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
         } else {
             $exactFiles += $full
@@ -112,10 +112,30 @@ function Stop-AntigravityProcesses {
     }
 }
 
+function Test-FileLooksLikePE {
+    # Cheap header-only check so huge non-PE files (logs, data blobs) are
+    # never read fully into memory just to be discarded.
+    param([string]$Path)
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            if ($fs.Length -lt 2) { return $false }
+            $hdr = New-Object byte[] 2
+            if ($fs.Read($hdr, 0, 2) -lt 2) { return $false }
+            return ($hdr[0] -eq 0x4D -and $hdr[1] -eq 0x5A)
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
 function Test-FileNeedsPatch {
     # Cheap pre-scan used only to decide whether it is worth stopping running
     # processes at all; the real patch pass re-reads the file afterwards.
     param([string]$Path)
+    if (-not (Test-FileLooksLikePE $Path)) { return $false }
     try {
         $bytes = [System.IO.File]::ReadAllBytes($Path)
     } catch {
@@ -171,7 +191,7 @@ function Move-IntoPlace {
         # -ErrorAction Stop matters: Move-Item failures are non-terminating by
         # default, which would let the caller log a successful patch/restore
         # even though the destination was never updated.
-        Move-Item -Force -ErrorAction Stop -Path $Source -Destination $Destination
+        Move-Item -Force -ErrorAction Stop -LiteralPath $Source -Destination $Destination
     }
 }
 
@@ -242,15 +262,15 @@ function Get-CandidateFiles {
     # the target path so restore can recreate the original binary.
     param([string]$Root, [switch]$IncludeBackups)
     if ([string]::IsNullOrWhiteSpace($Root)) { return @() }
-    if (-not (Test-Path $Root)) { return @() }
-    $item = Get-Item $Root
+    if (-not (Test-Path -LiteralPath $Root)) { return @() }
+    $item = Get-Item -LiteralPath $Root
     if ($item.PSIsContainer) {
         return Get-FilesUnder -Root $item.FullName | ForEach-Object {
             $name = [System.IO.Path]::GetFileName($_)
             if ($name.EndsWith(".ag-original")) {
                 if ($IncludeBackups) {
                     $target = $_.Substring(0, $_.Length - ".ag-original".Length)
-                    if (-not (Test-Path $target)) { $target }
+                    if (-not (Test-Path -LiteralPath $target)) { $target }
                 }
             } elseif (-not ($name.EndsWith(".ag-patch.tmp") -or $name.EndsWith(".ag-restore.tmp") -or $name.EndsWith(".ag-patched"))) {
                 $_
@@ -273,6 +293,7 @@ function Get-CandidateFiles {
 function Invoke-PatchFile {
     param([string]$Path, [bool]$IsDryRun)
 
+    if (-not (Test-FileLooksLikePE $Path)) { return $false }
     try {
         $bytes = [System.IO.File]::ReadAllBytes($Path)
     } catch {
@@ -321,7 +342,7 @@ function Invoke-PatchFile {
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip: $Path`: write failed, file may still be running: $($_.Exception.Message)"
-        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
         return $false
     }
 
@@ -336,7 +357,7 @@ function Invoke-RestoreFile {
     param([string]$Path, [switch]$Force)
 
     $backup = "$Path.ag-original"
-    if (-not (Test-Path $backup)) {
+    if (-not (Test-Path -LiteralPath $backup)) {
         return "none"
     }
 
@@ -345,8 +366,8 @@ function Invoke-RestoreFile {
     # A missing target is different: there is nothing to clobber, and
     # recreating it from the backup is exactly what the user asked for.
     $marker = "$Path.ag-patched"
-    if (-not $Force -and (Test-Path $Path)) {
-        if (Test-Path $marker) {
+    if (-not $Force -and (Test-Path -LiteralPath $Path)) {
+        if (Test-Path -LiteralPath $marker) {
             $expected = ""
             try { $expected = [System.IO.File]::ReadAllText($marker).Trim() } catch {}
             $actual = ""
@@ -356,7 +377,7 @@ function Invoke-RestoreFile {
                     # Already restored (repeat restore, or the backup was
                     # copied over the target manually). Succeed rather than
                     # warning about a "changed" file.
-                    Remove-Item -Force -ErrorAction SilentlyContinue $marker
+                    Remove-Item -Force -LiteralPath $marker -ErrorAction SilentlyContinue
                     Write-Log "INFO" "already restored: $Path"
                     return "restored"
                 }
@@ -364,18 +385,26 @@ function Invoke-RestoreFile {
                 return "refused"
             }
         } else {
-            # Legacy install without a sidecar: a current binary that still
-            # contains the original needle is an unpatched (newer) build --
-            # unless it is byte-identical to the backup, which means it was
-            # already restored from it.
+            # Legacy install without a sidecar. If the current file is
+            # byte-identical to the backup it is already restored. If it
+            # still contains the original needle it is an unpatched (newer)
+            # vendor build, so the backup is stale. If it contains neither
+            # marker, it is not clearly our patched build either (the vendor
+            # may have renamed the field), so refuse rather than clobber it.
+            if (Test-SameFileBytes $Path $backup) {
+                Write-Log "INFO" "already restored: $Path"
+                return "restored"
+            }
             try { $bytes = [System.IO.File]::ReadAllBytes($Path) } catch { $bytes = $null }
-            if ($bytes -and (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes)) {
-                if (Test-SameFileBytes $Path $backup) {
-                    Write-Log "INFO" "already restored: $Path"
-                    return "restored"
+            if ($null -ne $bytes) {
+                if (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes) {
+                    Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
+                    return "refused"
                 }
-                Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
-                return "refused"
+                if (-not (Test-ContainsBytes -Bytes $bytes -Needle $ReplacementBytes)) {
+                    Write-Log "WARN" "refusing to restore: $Path`: current file does not look patched (use -Force to override)"
+                    return "refused"
+                }
             }
         }
     }
@@ -388,24 +417,22 @@ function Invoke-RestoreFile {
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip restore: $Path`: $($_.Exception.Message)"
-        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
         return "error"
     }
 
     Write-Log "INFO" "restored original: $Path"
-    Remove-Item -Force -ErrorAction SilentlyContinue $marker
+    Remove-Item -Force -LiteralPath $marker -ErrorAction SilentlyContinue
     return "restored"
 }
 
 function Get-FileStatus {
     param([string]$Path)
 
+    if (-not (Test-FileLooksLikePE $Path)) { return $null }
     try {
         $bytes = [System.IO.File]::ReadAllBytes($Path)
     } catch {
-        return $null
-    }
-    if (-not (Test-LooksLikePE $bytes)) {
         return $null
     }
 
@@ -420,7 +447,7 @@ function Get-FileStatus {
     return [PSCustomObject]@{
         Path   = $Path
         State  = $state
-        Backup = Test-Path "$Path.ag-original"
+        Backup = Test-Path -LiteralPath "$Path.ag-original"
     }
 }
 
@@ -442,8 +469,10 @@ $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
 if ($Status) {
     $results = @()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($root in $Roots) {
-        foreach ($f in (Get-CandidateFiles -Root $root)) {
+        foreach ($f in @(Get-CandidateFiles -Root $root)) {
+            if ([string]::IsNullOrEmpty($f) -or -not $seen.Add($f)) { continue }
             $s = Get-FileStatus -Path $f
             if ($s) { $results += $s }
         }
@@ -465,14 +494,18 @@ if ($Status) {
 
 if ($Restore) {
     $restoreTargets = @()
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($root in $Roots) {
-        $restoreTargets += @(Get-CandidateFiles -Root $root -IncludeBackups)
+        foreach ($f in @(Get-CandidateFiles -Root $root -IncludeBackups)) {
+            if ([string]::IsNullOrEmpty($f) -or -not $seen.Add($f)) { continue }
+            $restoreTargets += $f
+        }
     }
     # Only stop running processes when there is actually something to revert.
     # A no-op restore must not kill the user's running Antigravity.
     $anyBackup = $false
     foreach ($f in $restoreTargets) {
-        if (Test-Path "$f.ag-original") { $anyBackup = $true; break }
+        if (Test-Path -LiteralPath "$f.ag-original") { $anyBackup = $true; break }
     }
     if ($anyBackup) {
         Stop-AntigravityProcesses -Roots $Roots -NoKill:$NoKill
@@ -504,10 +537,12 @@ if ($Restore) {
 $patchedCount = 0
 $foundAnyPath = $false
 $filesToPatch = @()
+$seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($root in $Roots) {
-    $files = Get-CandidateFiles -Root $root
-    if ($files.Count -gt 0 -or (Test-Path $root)) { $foundAnyPath = $true }
+    $files = @(Get-CandidateFiles -Root $root)
+    if ($files.Count -gt 0 -or (Test-Path -LiteralPath $root)) { $foundAnyPath = $true }
     foreach ($f in $files) {
+        if ([string]::IsNullOrEmpty($f) -or -not $seen.Add($f)) { continue }
         if ($DryRun) {
             if (Invoke-PatchFile -Path $f -IsDryRun:$true) { $patchedCount++ }
         } elseif (Test-FileNeedsPatch -Path $f) {

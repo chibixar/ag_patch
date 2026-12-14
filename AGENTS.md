@@ -70,14 +70,26 @@ Notes:
   (exit code `3` when any file is refused or fails). A missing target is
   safe to recreate from its backup. Restore must be idempotent: a repeat
   restore, or one after the backup was copied over the target by hand,
-  succeeds (`already restored`) instead of being refused. `uninstall.sh`
-  and `uninstall.ps1` must exit with the restore status so a caller can
-  tell an incomplete restore from success.
+  succeeds (`already restored`) instead of being refused. For a legacy
+  backup with no sidecar, restore still accepts an already-patched file
+  (or one whose bytes equal the backup) and refuses a file that looks
+  like neither marker (`use --force` to override). `uninstall.sh` and
+  `uninstall.ps1` must exit with the restore status so a caller can
+  tell an incomplete restore from success; `uninstall.sh` invokes the
+  runner through `bash` so a lost exec bit cannot block restore.
 - Restore should stream the backup and preserve the target's mode,
   ownership, and POSIX xattrs when the target still exists.
 - Explicit backup/temp/sidecar paths must never be patch targets, and a
   root that is a symlink to a directory must be traversed, not treated
   as a single file. A symlinked backup must restore its own target.
+  Candidate iteration yields regular files only (after resolving
+  symlinks), so FIFOs, devices, and dangling links are never opened.
+  Overlapping roots (e.g. a directory and a file inside it) must count
+  each binary once per run.
+- Windows filesystem access must use `-LiteralPath` (or .NET APIs),
+  because `[` and `]` are legal filename characters but wildcards for
+  `-Path`. Candidate loops must cheaply check the 2-byte `MZ` header
+  before loading a file into memory.
 - The macOS launchd agent must never `WatchPaths` the install dir or
   anything under it (the runner writes its log and pause marker there),
   or every run retriggers the watcher. The generated systemd `.path` unit
@@ -88,7 +100,8 @@ Notes:
 - `AG_DIRS` entries must be absolute before they reach the background
   runner (resolve relative entries at install time), and the generated
   runner must be shell-quoted (`%q` on POSIX) and pass `bash -n` before the
-  installer reports success. Duplicate roots are processed once.
+  installer reports success. Duplicate roots are processed once. The
+  generated systemd service must quote `ExecStart` for spaces in `$HOME`.
 - `--pause` / `-Pause` creates `<install dir>/paused`; background and
   plain runs skip while it exists. `--status`, `--restore`, and
   `--dry-run` still work. `--resume` / `-Resume` removes the marker and

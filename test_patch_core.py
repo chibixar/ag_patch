@@ -212,6 +212,21 @@ class TestCandidateIteration(TempDirCase):
         self.assertEqual(patch_core.walk_patch(link, do_resign=False, dry_run=False), 1)
         self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
 
+    def test_symlink_to_fifo_is_not_yielded(self):
+        fifo = os.path.join(self.tmp, "pipe")
+        try:
+            os.mkfifo(fifo)
+        except (OSError, AttributeError):
+            self.skipTest("FIFOs are not supported here")
+        link = os.path.join(self.tmp, "link")
+        try:
+            os.symlink(fifo, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        # Reading a FIFO would block forever; iteration must not offer it.
+        self.assertEqual(list(patch_core.iter_candidate_files(link)), [])
+
     def test_symlinked_backup_restores_correct_target(self):
         path = self.write("agy", make_elf(b"ineligible v1"))
         original = read_bytes(path)
@@ -732,6 +747,56 @@ class TestDuplicateRootDedup(TempDirCase):
         self.assertIn(patch_core.NEEDLE, read_bytes(path))
 
 
+class TestOverlappingRoots(TempDirCase):
+    def test_directory_and_file_inside_it_count_once(self):
+        path = self.write("sub/agy", make_elf(b"ineligible"))
+
+        code, out, err = run_main([self.tmp, path])
+        self.assertEqual(code, 0, err)
+        self.assertIn("patched 1 file(s)", out)
+
+        code, out, err = run_main(["--restore", self.tmp, path])
+        self.assertEqual(code, 0, err)
+        self.assertIn("restored 1 file(s)", out)
+        self.assertIn(patch_core.NEEDLE, read_bytes(path))
+
+    def test_status_lists_overlapping_roots_once(self):
+        path = self.write("sub/agy", make_elf(b"ineligible"))
+        code, out, err = run_main(["--status", self.tmp, path])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count(path), 1)
+        self.assertIn("(1 binaries checked)", out)
+
+
+class TestLegacyRestore(TempDirCase):
+    """Restores from installs that predate the .ag-patched sidecar."""
+
+    def _patched_legacy(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        os.remove(path + ".ag-patched")
+        return path, original
+
+    def test_legacy_patched_file_still_restores(self):
+        path, original = self._patched_legacy()
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(read_bytes(path), original)
+
+    def test_legacy_unknown_binary_is_not_clobbered(self):
+        path, _original = self._patched_legacy()
+        # Neither patched field nor original needle: possibly a vendor build
+        # that renamed the field, or an unrelated binary. Must refuse.
+        with open(path, "wb") as fh:
+            fh.write(make_elf(b"some other field name"))
+        report = patch_core.walk_restore_report(self.tmp)
+        self.assertEqual(report[patch_core.RESTORE_REFUSED], 1)
+        self.assertIn(b"some other field name", read_bytes(path))
+
+        # --force still lets the user take the backup.
+        self.assertEqual(patch_core.walk_restore(self.tmp, force=True), 1)
+
+
 class TestForceWithoutRestoreWarns(TempDirCase):
     def test_force_is_ignored_with_warning(self):
         path = self.write("agy", make_elf(b"ineligible"))
@@ -744,8 +809,9 @@ class TestForceWithoutRestoreWarns(TempDirCase):
 @unittest.skipUnless(sys.platform.startswith("linux"),
                      "install.sh integration tests use the Linux/systemd path on purpose")
 class TestInstallHardening(TempDirCase):
-    def _env(self, extra=None):
-        home = os.path.join(self.tmp, "home")
+    def _env(self, extra=None, home=None):
+        if home is None:
+            home = os.path.join(self.tmp, "home")
         os.makedirs(home, exist_ok=True)
         fakebin = os.path.join(self.tmp, "fakebin")
         os.makedirs(fakebin, exist_ok=True)
@@ -811,6 +877,36 @@ class TestInstallHardening(TempDirCase):
         run, _ = self._run_runner(home, env)
         self.assertEqual(run.returncode, 0, run.stdout.decode("utf-8", "replace"))
         self.assertIn(patch_core.REPLACEMENT, read_bytes(binary))
+
+    def test_home_with_shell_metacharacters(self):
+        custom_home = os.path.join(self.tmp, "home $x `y` 'q' \"d\" [b]")
+        root = os.path.join(self.tmp, "agroot")
+        os.makedirs(root)
+        binary = os.path.join(root, "language_server")
+        with open(binary, "wb") as fh:
+            fh.write(make_elf(b"ineligible"))
+        os.chmod(binary, 0o755)
+
+        home, env = self._env({"AG_DIRS": root}, home=custom_home)
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        runner = os.path.join(home, ".local", "bin", "ag-patch-run.sh")
+        self.assertEqual(subprocess.run(["bash", "-n", runner]).returncode, 0)
+        run, _ = self._run_runner(home, env)
+        self.assertEqual(run.returncode, 0, run.stdout.decode("utf-8", "replace"))
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(binary))
+
+        log = os.path.join(home, ".local", "share", "ag_patch", "ag-patch.log")
+        self.assertTrue(os.path.exists(log))
+
+        pause = subprocess.run(
+            ["bash", runner, "--pause"], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        )
+        self.assertEqual(pause.returncode, 0, pause.stdout.decode("utf-8", "replace"))
+        self.assertTrue(os.path.exists(
+            os.path.join(home, ".local", "share", "ag_patch", "paused")))
 
     def test_default_path_unit_matches_standalone(self):
         home, env = self._env()

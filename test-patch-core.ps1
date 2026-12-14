@@ -277,6 +277,60 @@ $text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString($bytes)
 Assert-True $text.Contains("inexigible") "-NoKill: patching still succeeds"
 Remove-Item -Recurse -Force $dir
 
+# --- Legacy restore (no sidecar): a legacy-patched binary still restores ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+$original = [System.IO.File]::ReadAllBytes($file)
+Invoke-Core -RootPath $dir | Out-Null
+Remove-Item -Force "$file.ag-patched"
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "restored original") "legacy restore: patched binary with no sidecar restores"
+Assert-Equal 0 $LASTEXITCODE "legacy restore: exits 0"
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, [System.IO.File]::ReadAllBytes($file))) "legacy restore: exact original bytes"
+Remove-Item -Recurse -Force $dir
+
+# --- Legacy restore (no sidecar): refuses a binary that is no longer recognizable ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+$original = [System.IO.File]::ReadAllBytes($file)
+Invoke-Core -RootPath $dir | Out-Null
+Remove-Item -Force "$file.ag-patched"
+New-FakePE -Path $file -Payload "some other field name"
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "current file does not look patched") "legacy restore: refuses unknown binary"
+Assert-Equal 3 $LASTEXITCODE "legacy restore: unknown binary exits with code 3"
+$out = Invoke-Core -RootPath $dir -RestoreFlag -ForceFlag
+Assert-True ($out -match "restored original") "legacy restore: -Force overrides the refusal"
+Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, [System.IO.File]::ReadAllBytes($file))) "legacy restore: -Force restores the original"
+Remove-Item -Recurse -Force $dir
+
+# --- Overlapping roots (directory + file inside it) are processed once ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible"
+$out = & $CorePath -Roots @($dir, $file) *>&1 | Out-String
+Assert-True ($out -match "patched 1 file") "overlap: patch counts the file once"
+$out = & $CorePath -Roots @($dir, $file) -Restore *>&1 | Out-String
+Assert-True ($out -match "restored 1 file") "overlap: restore counts the file once"
+Remove-Item -Recurse -Force $dir
+
+# --- Paths containing wildcard characters ([ ]) are handled literally ---
+$dir = New-ScratchDir
+$weird = Join-Path $dir "dir [bracket]"
+[System.IO.Directory]::CreateDirectory($weird) | Out-Null
+$file = Join-Path $weird "agy.exe"
+$bytes = [byte[]](0x4D, 0x5A) + ([byte[]](,0x00 * 50)) + [System.Text.Encoding]::ASCII.GetBytes("ineligible") + ([byte[]](,0x00 * 20))
+[System.IO.File]::WriteAllBytes($file, $bytes)
+$out = Invoke-Core -RootPath $weird
+Assert-True ($out -match "patched 1") "bracket path: patched"
+$out = Invoke-Core -RootPath $weird -StatusFlag
+Assert-True ($out -match "PATCHED") "bracket path: status finds it"
+$out = Invoke-Core -RootPath $weird -RestoreFlag
+Assert-True ($out -match "restored original") "bracket path: restore works"
+Remove-Item -Recurse -Force -LiteralPath $dir
+
 # --- Version flag ---
 $out = & $CorePath -Version *>&1 | Out-String
 Assert-True ($out -match "ag_patch \d+\.\d+\.\d+") "version: prints a semver-looking string"

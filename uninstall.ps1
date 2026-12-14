@@ -28,15 +28,20 @@ Write-Host "Removed Scheduled Task: AGPatch"
 
 $RestoreExit = 0
 if ($Restore) {
-    if (Test-Path $RunnerPath) {
+    if (Test-Path -LiteralPath $RunnerPath) {
         Write-Host "Restoring original binaries..."
         $global:LASTEXITCODE = 0
-        if ($Force) {
-            & $RunnerPath -Restore -Force
-        } else {
-            & $RunnerPath -Restore
+        try {
+            if ($Force) {
+                & $RunnerPath -Restore -Force
+            } else {
+                & $RunnerPath -Restore
+            }
+            $RestoreExit = $LASTEXITCODE
+        } catch {
+            Write-Host "Restore runner failed: $($_.Exception.Message)"
+            $RestoreExit = 1
         }
-        $RestoreExit = $LASTEXITCODE
         # A runner that failed to load/parse never sets an exit code; do not
         # mistake that for a successful restore.
         if ($null -eq $RestoreExit) { $RestoreExit = 1 }
@@ -47,8 +52,12 @@ if ($Restore) {
     }
 }
 
-Remove-Item -Recurse -Force $InstallDir
-Write-Host "Removed installed scripts under %LOCALAPPDATA%\AGPatch"
+Remove-Item -Recurse -Force -LiteralPath $InstallDir -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $InstallDir) {
+    Write-Host "Warning: could not fully remove %LOCALAPPDATA%\AGPatch (files may be in use)."
+} else {
+    Write-Host "Removed installed scripts under %LOCALAPPDATA%\AGPatch"
+}
 
 if ($Restore) {
     if ($RestoreExit -eq 0) {
