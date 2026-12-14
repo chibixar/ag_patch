@@ -59,7 +59,7 @@ if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
@@ -443,7 +443,11 @@ def _file_contains(path: str, needle: bytes) -> bool:
                     return False
                 if needle in overlap + chunk:
                     return True
-                overlap = (overlap + chunk)[-(len(needle) - 1):]
+                # Keep just enough bytes to catch a match straddling the
+                # chunk boundary. For a 1-byte needle there is no carry-over;
+                # slicing at 0 would re-append every chunk (unbounded growth).
+                keep = len(needle) - 1
+                overlap = (overlap + chunk)[-keep:] if keep > 0 else b""
     except OSError:
         return False
 
@@ -630,6 +634,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.force and not args.restore:
+        _log("WARN", "--force only applies to --restore; ignoring it", sys.stderr)
+
+    # The runner and AG_DIRS can hand us the same location twice (e.g. a
+    # directory and a symlinked alias of it). Process each resolved root
+    # once so restore/status counts do not double up.
+    if args.roots:
+        unique_roots = []
+        seen_roots = set()
+        for root in args.roots:
+            key = os.path.realpath(root)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            unique_roots.append(root)
+        args.roots = unique_roots
 
     if not args.roots:
         # The installed runner always supplies roots, but a direct CLI call

@@ -112,7 +112,7 @@ if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
@@ -496,7 +496,11 @@ def _file_contains(path: str, needle: bytes) -> bool:
                     return False
                 if needle in overlap + chunk:
                     return True
-                overlap = (overlap + chunk)[-(len(needle) - 1):]
+                # Keep just enough bytes to catch a match straddling the
+                # chunk boundary. For a 1-byte needle there is no carry-over;
+                # slicing at 0 would re-append every chunk (unbounded growth).
+                keep = len(needle) - 1
+                overlap = (overlap + chunk)[-keep:] if keep > 0 else b""
     except OSError:
         return False
 
@@ -684,6 +688,23 @@ def main(argv):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.force and not args.restore:
+        _log("WARN", "--force only applies to --restore; ignoring it", sys.stderr)
+
+    # The runner and AG_DIRS can hand us the same location twice (e.g. a
+    # directory and a symlinked alias of it). Process each resolved root
+    # once so restore/status counts do not double up.
+    if args.roots:
+        unique_roots = []
+        seen_roots = set()
+        for root in args.roots:
+            key = os.path.realpath(root)
+            if key in seen_roots:
+                continue
+            seen_roots.add(key)
+            unique_roots.append(root)
+        args.roots = unique_roots
+
     if not args.roots:
         # The installed runner always supplies roots, but a direct CLI call
         # with only a read-only/manual flag is a legitimate "nothing to do
@@ -760,7 +781,6 @@ def main(argv):
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-
 PATCH_CORE_PY_EOF
 chmod +x "$INSTALL_DIR/patch_core.py"
 
@@ -789,10 +809,21 @@ else
 fi
 
 # User-extendable: AG_DIRS="/custom/path:/another" bash install.sh
+# Resolve relative entries against the install-time working directory: the
+# background runner starts from the service manager's cwd, where a relative
+# root would point somewhere else entirely.
 if [ -n "${AG_DIRS:-}" ]; then
   IFS=':' read -ra EXTRA <<< "$AG_DIRS"
   if [ ${#EXTRA[@]} -gt 0 ]; then
-    DEFAULT_ROOTS+=("${EXTRA[@]}")
+    for r in "${EXTRA[@]}"; do
+      if [ -z "$r" ]; then
+        continue
+      fi
+      case "$r" in
+        /*) DEFAULT_ROOTS+=("$r") ;;
+        *)  DEFAULT_ROOTS+=("$PWD/$r") ;;
+      esac
+    done
   fi
 fi
 
@@ -814,6 +845,22 @@ if [ ${#CLI_DIRS[@]} -gt 0 ]; then
   for d in "${CLI_DIRS[@]}"; do
     ROOTS+=("$d/agy")
   done
+fi
+
+# Drop duplicates (AG_DIRS can repeat a default, and the CLI root can collide
+# with one). Newline-delimited set rather than an empty-array expansion, which
+# bash 3.2 rejects under `set -u`.
+if [ ${#ROOTS[@]} -gt 0 ]; then
+  DEDUPED_ROOTS=()
+  SEEN_ROOTS=$'\n'
+  for r in "${ROOTS[@]}"; do
+    case "$SEEN_ROOTS" in
+      *$'\n'"$r"$'\n'*) continue ;;
+    esac
+    SEEN_ROOTS="$SEEN_ROOTS$r"$'\n'
+    DEDUPED_ROOTS+=("$r")
+  done
+  ROOTS=("${DEDUPED_ROOTS[@]}")
 fi
 
 any_present=0
@@ -906,7 +953,10 @@ python3 "$INSTALL_DIR/patch_core.py" $RESIGN_FLAG \\
 EOF
 if [ ${#ROOTS[@]} -gt 0 ]; then
   for r in "${ROOTS[@]}"; do
-    printf '  "%s" \\\n' "$r" >> "$BIN_DIR/ag-patch-run.sh"
+    # %q shell-quotes arbitrary AG_DIRS values. Plain "%s" inside double
+    # quotes let "$", backticks, or a literal quote in a path either expand
+    # at run time or break the generated script's syntax outright.
+    printf '  %q \\\n' "$r" >> "$BIN_DIR/ag-patch-run.sh"
   done
 fi
 cat >> "$BIN_DIR/ag-patch-run.sh" <<'EOF'
@@ -916,6 +966,13 @@ cat >> "$BIN_DIR/ag-patch-run.sh" <<EOF
   2>&1 | tee -a "$LOG_FILE"
 exit "\${PIPESTATUS[0]}"
 EOF
+if ! bash -n "$BIN_DIR/ag-patch-run.sh"; then
+  echo "Error: the generated background runner is not valid bash." >&2
+  echo "This usually means a path in AG_DIRS contains characters the" >&2
+  echo "installer could not encode. The installed script was left in" >&2
+  echo "place for inspection: $BIN_DIR/ag-patch-run.sh" >&2
+  exit 1
+fi
 chmod +x "$BIN_DIR/ag-patch-run.sh"
 
 echo
@@ -925,6 +982,17 @@ echo
 echo "Log file: $LOG_FILE"
 
 # --- Background auto re-patch, per OS --------------------------------------
+
+# Never watch the install dir or anything under it: the runner appends to
+# ag-patch.log and rewrites the paused marker there, so a watcher on those
+# paths (possible via AG_DIRS) would retrigger on every run. Defined before
+# the OS branch so both the launchd plist and the systemd path unit use it.
+is_install_path() {
+  case "$1" in
+    "$INSTALL_DIR"|"$INSTALL_DIR"/*) return 0 ;;
+  esac
+  return 1
+}
 
 if [ "$OS" = "Darwin" ]; then
   PLIST_DIR="$HOME/Library/LaunchAgents"
@@ -954,17 +1022,6 @@ if [ "$OS" = "Darwin" ]; then
   # /Applications/Antigravity.app appearing) without waiting for the timer.
   # The timer remains the fallback for deeper changes and for directories
   # that do not exist yet (e.g. ~/Applications on a fresh account).
-  #
-  # Never watch the install dir or anything under it: the runner appends to
-  # ag-patch.log and rewrites the paused marker there, so watching those
-  # paths (possible via AG_DIRS) would retrigger launchd on every run.
-  is_install_path() {
-    case "$1" in
-      "$INSTALL_DIR"|"$INSTALL_DIR"/*) return 0 ;;
-    esac
-    return 1
-  }
-
   WATCH_PATHS=()
   if [ ${#DEFAULT_ROOTS[@]} -gt 0 ]; then
     for r in "${DEFAULT_ROOTS[@]}"; do
@@ -1056,9 +1113,6 @@ else
   UNIT_DIR="$HOME/.config/systemd/user"
   mkdir -p "$UNIT_DIR"
 
-  # systemd units are not XML, and every path here is the fixed specifier
-  # %h/... rather than an interpolated user root, so there is nothing to
-  # escape for the paths this installer writes.
   cat > "$UNIT_DIR/ag-patch.service" <<'SERVICE_EOF'
 [Unit]
 Description=Re-apply the Antigravity ineligible-field patch
@@ -1068,14 +1122,37 @@ Type=oneshot
 ExecStart=%h/.local/bin/ag-patch-run.sh
 SERVICE_EOF
 
-  cat > "$UNIT_DIR/ag-patch.path" <<'PATH_EOF'
+  # PathChanged lines are generated from the resolved roots, not hardcoded,
+  # so a custom AG_DIRS install is watched too. Paths under $HOME use the %h
+  # specifier (matching the static service unit and keeping the default
+  # output identical to the standalone ag-patch.path); a literal % in any
+  # other path is doubled so systemd does not read it as a specifier.
+  systemd_path() {
+    case "$1" in
+      "$HOME") printf '%%h' ;;
+      "$HOME"/*)
+        local rest="${1#"$HOME"/}"
+        printf '%%h/%s' "${rest//%/%%}" ;;
+      *) printf '%s' "${1//%/%%}" ;;
+    esac
+  }
+  SYSTEMD_PATH_LINES=""
+  if [ ${#ROOTS[@]} -gt 0 ]; then
+    for r in "${ROOTS[@]}"; do
+      if is_install_path "$r"; then
+        continue
+      fi
+      SYSTEMD_PATH_LINES="${SYSTEMD_PATH_LINES}PathChanged=$(systemd_path "$r")
+"
+    done
+  fi
+
+  cat > "$UNIT_DIR/ag-patch.path" <<PATH_EOF
 [Unit]
 Description=Watch Antigravity's install directory for updates
 
 [Path]
-PathChanged=%h/.local/share/antigravity
-PathChanged=%h/.local/bin/agy
-Unit=ag-patch.service
+${SYSTEMD_PATH_LINES}Unit=ag-patch.service
 
 [Install]
 WantedBy=default.target

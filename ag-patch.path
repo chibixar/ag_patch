@@ -3,6 +3,7 @@ Description=Watch Antigravity's install directory for updates
 
 [Path]
 PathChanged=%h/.local/share/antigravity
+PathChanged=/opt/antigravity
 PathChanged=%h/.local/bin/agy
 Unit=ag-patch.service
 

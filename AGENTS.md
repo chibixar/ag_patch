@@ -21,10 +21,10 @@ Relevant entry points:
 - Keep the patch scoped to the `ineligible` -> `inexigible` byte rewrite.
   Never add networking, proxy, DNS, telemetry, or licensing changes.
 - Use only the standard library. Do not add runtime or test dependencies.
-- `install.ps1`, `uninstall.ps1`, and `ag-patch-core.ps1` must stay pure
-  ASCII. Windows PowerShell 5.1 decodes BOM-less files with the system
-  ANSI code page; one non-ASCII byte can silently break parsing. Use a
-  plain `-`, never an em dash.
+- `install.ps1`, `uninstall.ps1`, `ag-patch-core.ps1`, and
+  `test-patch-core.ps1` must stay pure ASCII. Windows PowerShell 5.1
+  decodes BOM-less files with the system ANSI code page; one non-ASCII
+  byte can silently break parsing. Use a plain `-`, never an em dash.
 - `install.sh` embeds a byte-identical copy of `patch_core.py`.
   `install.ps1` embeds a copy of `ag-patch-core.ps1` (without the final
   newline). Any edit to a standalone core must be synced into its
@@ -53,11 +53,12 @@ Notes:
   CI under both PowerShell 7+ and Windows PowerShell 5.1.
 - The install integration tests in `test_patch_core.py` run only on
   Linux by design.
-- CI also runs the embedded-copy equality checks and the four-way
-  version consistency check in `.github/workflows/test.yml`. Run those
-  checks after touching either embedded copy.
-- CI byte-scans `install.ps1`, `uninstall.ps1`, and `ag-patch-core.ps1`
-  for non-ASCII bytes.
+- CI also runs the embedded-copy equality checks, the standalone
+  systemd-unit sync check, and the four-way version consistency check in
+  `.github/workflows/test.yml`. Run those checks after touching either
+  embedded copy or the committed units.
+- CI byte-scans `install.ps1`, `uninstall.ps1`, `ag-patch-core.ps1`, and
+  `test-patch-core.ps1` for non-ASCII bytes.
 
 ## Core behavior invariants
 
@@ -79,8 +80,15 @@ Notes:
   as a single file. A symlinked backup must restore its own target.
 - The macOS launchd agent must never `WatchPaths` the install dir or
   anything under it (the runner writes its log and pause marker there),
-  or every run retriggers the watcher. Windows must disable/stop the
+  or every run retriggers the watcher. The generated systemd `.path` unit
+  must apply the same exclusion and must be built from the resolved roots
+  (defaults plus `AG_DIRS`), not a hardcoded list; its default output must
+  match the committed `ag-patch.path`. Windows must disable/stop the
   scheduled task before restoring.
+- `AG_DIRS` entries must be absolute before they reach the background
+  runner (resolve relative entries at install time), and the generated
+  runner must be shell-quoted (`%q` on POSIX) and pass `bash -n` before the
+  installer reports success. Duplicate roots are processed once.
 - `--pause` / `-Pause` creates `<install dir>/paused`; background and
   plain runs skip while it exists. `--status`, `--restore`, and
   `--dry-run` still work. `--resume` / `-Resume` removes the marker and
@@ -106,5 +114,5 @@ Notes:
 3. Run the PowerShell tests if `pwsh` is available.
 4. Confirm the embedded copies match their standalone sources.
 5. Confirm all four version strings agree.
-6. Confirm the three `.ps1` files are pure ASCII.
+6. Confirm the four `.ps1` files are pure ASCII.
 7. Review `git diff` and do not commit unless asked.

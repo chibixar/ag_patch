@@ -183,8 +183,6 @@ class TestSymlinkCycles(TempDirCase):
         self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
 
 
-@unittest.skipUnless(sys.platform.startswith("linux"),
-                     "install.sh integration test uses the Linux path on purpose")
 class TestCandidateIteration(TempDirCase):
     def test_explicit_backup_root_is_not_patched(self):
         path = self.write("agy", make_elf(b"ineligible"))
@@ -233,6 +231,8 @@ class TestCandidateIteration(TempDirCase):
         self.assertEqual(read_bytes(path), original)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "install.sh integration tests use the Linux/systemd path on purpose")
 class TestInstallLateDiscovery(TempDirCase):
     def test_install_with_nothing_then_created_later_is_patched(self):
         repo = os.path.dirname(os.path.abspath(__file__))
@@ -704,6 +704,190 @@ class TestArgParsing(unittest.TestCase):
         args = parser.parse_args(["/a", "--status"])
         self.assertTrue(args.status)
         self.assertEqual(args.roots, ["/a"])
+
+
+class TestFileContains(TempDirCase):
+    def test_single_byte_needle_found(self):
+        path = self.write("blob", b"abcxdef")
+        self.assertTrue(patch_core._file_contains(path, b"x"))
+
+    def test_single_byte_needle_absent(self):
+        # The old overlap math kept the whole stream when len(needle) == 1;
+        # this must terminate and report absent without quadratic copying.
+        path = self.write("blob", b"abcdef" * 200000)
+        self.assertFalse(patch_core._file_contains(path, b"x"))
+
+
+class TestDuplicateRootDedup(TempDirCase):
+    def test_repeated_root_counts_once(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+
+        code, out, err = run_main([self.tmp, self.tmp])
+        self.assertEqual(code, 0, err)
+        self.assertIn("patched 1 file(s)", out)
+
+        code, out, err = run_main(["--restore", self.tmp, self.tmp])
+        self.assertEqual(code, 0, err)
+        self.assertIn("restored 1 file(s)", out)
+        self.assertIn(patch_core.NEEDLE, read_bytes(path))
+
+
+class TestForceWithoutRestoreWarns(TempDirCase):
+    def test_force_is_ignored_with_warning(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        code, out, err = run_main(["--force", self.tmp])
+        self.assertEqual(code, 0, err)
+        self.assertIn("--force only applies to --restore", err)
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"),
+                     "install.sh integration tests use the Linux/systemd path on purpose")
+class TestInstallHardening(TempDirCase):
+    def _env(self, extra=None):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home, exist_ok=True)
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin, exist_ok=True)
+        stub = os.path.join(fakebin, "systemctl")
+        if not os.path.exists(stub):
+            with open(stub, "w") as fh:
+                fh.write("#!/bin/sh\nexit 1\n")
+            os.chmod(stub, 0o755)
+        env = dict(os.environ)
+        env["HOME"] = home
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        env.pop("AG_DIRS", None)
+        env.update(extra or {})
+        return home, env
+
+    def _install(self, env, cwd=None):
+        repo = os.path.dirname(os.path.abspath(__file__))
+        return subprocess.run(
+            ["bash", os.path.join(repo, "install.sh")],
+            env=env, cwd=cwd, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        )
+
+    def _run_runner(self, home, env):
+        runner = os.path.join(home, ".local", "bin", "ag-patch-run.sh")
+        return subprocess.run(
+            ["bash", runner], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        ), runner
+
+    def test_ag_dirs_with_shell_metacharacters(self):
+        weird = os.path.join(self.tmp, "root $dollar `tick` 'quote\"x")
+        os.makedirs(weird)
+        binary = os.path.join(weird, "language_server")
+        with open(binary, "wb") as fh:
+            fh.write(make_elf(b"ineligible"))
+        os.chmod(binary, 0o755)
+
+        home, env = self._env({"AG_DIRS": weird})
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        run, runner = self._run_runner(home, env)
+        self.assertEqual(subprocess.run(["bash", "-n", runner]).returncode, 0)
+        self.assertEqual(run.returncode, 0, run.stdout.decode("utf-8", "replace"))
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(binary))
+
+    def test_relative_ag_dirs_resolved_at_install_time(self):
+        rel = "relative_root"
+        binary = os.path.join(self.tmp, rel, "language_server")
+        os.makedirs(os.path.dirname(binary))
+        with open(binary, "wb") as fh:
+            fh.write(make_elf(b"ineligible"))
+        os.chmod(binary, 0o755)
+
+        home, env = self._env({"AG_DIRS": rel})
+        install = self._install(env, cwd=self.tmp)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        runner = os.path.join(home, ".local", "bin", "ag-patch-run.sh")
+        with open(runner) as fh:
+            self.assertIn(os.path.join(self.tmp, rel), fh.read())
+        run, _ = self._run_runner(home, env)
+        self.assertEqual(run.returncode, 0, run.stdout.decode("utf-8", "replace"))
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(binary))
+
+    def test_default_path_unit_matches_standalone(self):
+        home, env = self._env()
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        repo = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
+            generated = fh.read()
+        with open(os.path.join(repo, "ag-patch.path")) as fh:
+            standalone = fh.read()
+        self.assertEqual(generated, standalone)
+
+    def test_custom_roots_watched_and_percent_escaped(self):
+        custom = os.path.join(self.tmp, "custom %root")
+        os.makedirs(custom)
+        home, env = self._env({"AG_DIRS": custom})
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
+            text = fh.read()
+        # A literal % must be doubled so systemd does not treat it as a
+        # specifier (and %h only appears for $HOME-relative roots).
+        self.assertIn("PathChanged=" + custom.replace("%", "%%"), text)
+
+    def test_install_dir_is_not_watched(self):
+        install_dir = os.path.join(self.tmp, "home", ".local", "share", "ag_patch")
+        home, env = self._env({"AG_DIRS": install_dir})
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
+            text = fh.read()
+        self.assertNotIn(install_dir, text)
+
+
+class TestDarwinLaunchAgent(TempDirCase):
+    def test_watch_paths_exclude_install_dir_and_escape_xml(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        with open(os.path.join(fakebin, "uname"), "w") as fh:
+            fh.write("#!/bin/sh\necho Darwin\n")
+        with open(os.path.join(fakebin, "launchctl"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        for name in ("uname", "launchctl"):
+            os.chmod(os.path.join(fakebin, name), 0o755)
+
+        custom = os.path.join(self.tmp, "custom & <root>")
+        os.makedirs(custom)
+        binary = os.path.join(custom, "language_server")
+        with open(binary, "wb") as fh:
+            fh.write(make_macho(b"ineligible"))
+        os.chmod(binary, 0o755)
+
+        install_dir = os.path.join(home, ".local", "share", "ag_patch")
+        env = dict(os.environ)
+        env["HOME"] = home
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        env["AG_DIRS"] = custom + os.pathsep + install_dir
+
+        repo = os.path.dirname(os.path.abspath(__file__))
+        install = subprocess.run(
+            ["bash", os.path.join(repo, "install.sh")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        plist_path = os.path.join(home, "Library", "LaunchAgents", "com.agpatch.patch.plist")
+        self.assertTrue(os.path.exists(plist_path))
+        with open(plist_path) as fh:
+            text = fh.read()
+        escaped = custom.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        self.assertIn(escaped, text)
+        self.assertNotIn(install_dir, text)
 
 
 if __name__ == "__main__":

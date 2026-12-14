@@ -41,7 +41,7 @@ param(
     [switch]$Version
 )
 
-$AgPatchVersion = "2.1.0"
+$AgPatchVersion = "2.2.0"
 if ($Version) {
     Write-Host "ag_patch $AgPatchVersion"
     exit 0
@@ -207,6 +207,33 @@ function Test-SameFileBytes {
     }
 }
 
+function Get-FilesUnder {
+    # Manual walk instead of Get-ChildItem -Recurse: that follows directory
+    # junctions/symlinks without any cycle detection, so a single link cycle
+    # can recurse forever (the Python core guards this with a visited-inode
+    # set). Skipping nested reparse points keeps cycles impossible; the root
+    # itself is still traversed, matching a symlinked-root argument.
+    param([string]$Root)
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $entries = $null
+        try { $entries = [System.IO.Directory]::GetFileSystemEntries($dir) } catch { continue }
+        foreach ($entry in $entries) {
+            $attr = $null
+            try { $attr = [System.IO.File]::GetAttributes($entry) } catch { continue }
+            if ($attr -band [System.IO.FileAttributes]::Directory) {
+                if (-not ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
+                    $stack.Push($entry)
+                }
+            } else {
+                $entry
+            }
+        }
+    }
+}
+
 function Get-CandidateFiles {
     # Mirrors patch_core.py's iter_candidate_files: a root may be a
     # single file (the CLI binary passed directly) or a directory to
@@ -218,17 +245,17 @@ function Get-CandidateFiles {
     if (-not (Test-Path $Root)) { return @() }
     $item = Get-Item $Root
     if ($item.PSIsContainer) {
-        return Get-ChildItem -Path $Root -Recurse -File -ErrorAction SilentlyContinue |
-            ForEach-Object {
-                if ($_.Name.EndsWith(".ag-original")) {
-                    if ($IncludeBackups) {
-                        $target = $_.FullName.Substring(0, $_.FullName.Length - ".ag-original".Length)
-                        if (-not (Test-Path $target)) { $target }
-                    }
-                } elseif (-not ($_.Name.EndsWith(".ag-patch.tmp") -or $_.Name.EndsWith(".ag-restore.tmp") -or $_.Name.EndsWith(".ag-patched"))) {
-                    $_.FullName
+        return Get-FilesUnder -Root $item.FullName | ForEach-Object {
+            $name = [System.IO.Path]::GetFileName($_)
+            if ($name.EndsWith(".ag-original")) {
+                if ($IncludeBackups) {
+                    $target = $_.Substring(0, $_.Length - ".ag-original".Length)
+                    if (-not (Test-Path $target)) { $target }
                 }
+            } elseif (-not ($name.EndsWith(".ag-patch.tmp") -or $name.EndsWith(".ag-restore.tmp") -or $name.EndsWith(".ag-patched"))) {
+                $_
             }
+        }
     } else {
         if ($IncludeBackups -and $item.Name.EndsWith(".ag-original")) {
             $target = $item.FullName.Substring(0, $item.FullName.Length - ".ag-original".Length)
@@ -280,16 +307,17 @@ function Invoke-PatchFile {
         return $false
     }
 
-    # One clone, then overwrite in place. Both needle and replacement are the
-    # same length, so no offset after a match moves.
-    $newBytes = [byte[]]$bytes.Clone()
+    # Overwrite the loaded bytes in place (the backup above already captured
+    # the original). Cloning first would hold two full copies of a binary that
+    # can be hundreds of MB; needle and replacement are the same length, so
+    # no offset after a match moves.
     foreach ($idx in $offsets) {
-        [Array]::Copy($ReplacementBytes, 0, $newBytes, $idx, $ReplacementBytes.Length)
+        [Array]::Copy($ReplacementBytes, 0, $bytes, $idx, $ReplacementBytes.Length)
     }
 
     $tmp = "$Path.ag-patch.tmp"
     try {
-        [System.IO.File]::WriteAllBytes($tmp, $newBytes)
+        [System.IO.File]::WriteAllBytes($tmp, $bytes)
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip: $Path`: write failed, file may still be running: $($_.Exception.Message)"
@@ -352,16 +380,11 @@ function Invoke-RestoreFile {
         }
     }
 
-    try {
-        $data = [System.IO.File]::ReadAllBytes($backup)
-    } catch {
-        Write-Log "WARN" "skip restore: $backup`: cannot read backup: $($_.Exception.Message)"
-        return "error"
-    }
-
     $tmp = "$Path.ag-restore.tmp"
     try {
-        [System.IO.File]::WriteAllBytes($tmp, $data)
+        # Stream the copy instead of ReadAllBytes + WriteAllBytes: backups are
+        # full binaries and loading one whole into memory is avoidable.
+        [System.IO.File]::Copy($backup, $tmp, $true)
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip restore: $Path`: $($_.Exception.Message)"

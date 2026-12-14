@@ -65,7 +65,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import sys
-          files = ["install.ps1", "uninstall.ps1", "ag-patch-core.ps1"]
+          files = ["install.ps1", "uninstall.ps1", "ag-patch-core.ps1", "test-patch-core.ps1"]
           failed = False
           for f in files:
               data = open(f, "rb").read()
@@ -191,10 +191,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Parse install.ps1 / uninstall.ps1 / ag-patch-core.ps1
+      - name: Parse install.ps1 / uninstall.ps1 / ag-patch-core.ps1 / test-patch-core.ps1
         shell: pwsh
         run: |
-          $files = @("install.ps1", "uninstall.ps1", "ag-patch-core.ps1")
+          $files = @("install.ps1", "uninstall.ps1", "ag-patch-core.ps1", "test-patch-core.ps1")
           $failed = $false
           foreach ($f in $files) {
             $errors = $null
@@ -221,13 +221,36 @@ jobs:
           python3 - <<'PY'
           content = open('install.sh').read()
           start_marker = "cat > \"$INSTALL_DIR/patch_core.py\" <<'PATCH_CORE_PY_EOF'\n"
-          end_marker = "\nPATCH_CORE_PY_EOF\n"
+          # The terminator sits on its own line immediately after the embedded
+          # file's final newline; a leading "\n" here would silently absorb an
+          # extra blank line and let a drifted copy pass.
+          end_marker = "PATCH_CORE_PY_EOF\n"
           start = content.index(start_marker) + len(start_marker)
           end = content.index(end_marker, start)
           embedded = content[start:end]
           standalone = open('patch_core.py').read()
           assert embedded == standalone, "install.sh's embedded patch_core.py has drifted from the standalone file"
           print("OK: embedded copy matches patch_core.py")
+          PY
+      - name: standalone systemd units match what install.sh generates
+        run: |
+          python3 - <<'PY'
+          # install.sh generates the user units from its default roots; the
+          # committed copies are convenience/reference files and must not
+          # drift from the defaults. The generated .path is compared end to
+          # end by the Linux integration tests; this guards the static two.
+          content = open('install.sh').read()
+          for unit in ("service", "timer"):
+              start_marker = 'cat > "$UNIT_DIR/ag-patch.%s" <<\'%s_EOF\'\n' % (
+                  unit, unit.upper())
+              end_marker = "%s_EOF\n" % unit.upper()
+              start = content.index(start_marker) + len(start_marker)
+              end = content.index(end_marker, start)
+              embedded = content[start:end]
+              standalone = open('ag-patch.%s' % unit).read()
+              assert embedded == standalone, (
+                  "ag-patch.%s has drifted from install.sh's generated unit" % unit)
+              print("OK: ag-patch.%s matches install.sh" % unit)
           PY
       - name: ag-patch-core.ps1 embedded in install.ps1
         run: |

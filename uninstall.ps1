@@ -37,6 +37,9 @@ if ($Restore) {
             & $RunnerPath -Restore
         }
         $RestoreExit = $LASTEXITCODE
+        # A runner that failed to load/parse never sets an exit code; do not
+        # mistake that for a successful restore.
+        if ($null -eq $RestoreExit) { $RestoreExit = 1 }
         Write-Host ""
     } else {
         Write-Host "Installed runner not found; cannot perform an automatic restore."

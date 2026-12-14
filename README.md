@@ -105,7 +105,7 @@ revert and keep the timer from re-patching.
 |---|---|---|---|
 | Finds Antigravity | `~/.local/share/antigravity`, `/opt/antigravity`, CLI at `~/.local/bin/agy` | `/Applications/Antigravity.app`, `~/Applications/Antigravity.app` | Any `*Antigravity*` folder under `%LOCALAPPDATA%\Programs`, Program Files |
 | Patches it now | ✓ | ✓ (then ad-hoc re-signs the app bundle and clears quarantine, or Gatekeeper refuses to launch it) | ✓ (stops any running Antigravity/language_server process first, since Windows locks open executables) |
-| Re-patches after updates | systemd user **path** unit (fires on change) + **timer** every 30 min as a backup | launchd agent with `WatchPaths` for existing roots/parents + a 30 min interval | Scheduled Task, triggered at logon + every 30 min |
+| Re-patches after updates | systemd user **path** unit (fires on change, generated from the resolved roots including `AG_DIRS`) + **timer** every 30 min as a backup | launchd agent with `WatchPaths` for existing roots/parents + a 30 min interval | Scheduled Task, triggered at logon + every 30 min |
 | Needs admin/sudo? | No, if installed per-user (default). `/opt` installs need one manual elevated step — see below. | No | No, if installed per-user (default, under `%LOCALAPPDATA%`). System-wide Program Files installs need Run-as-Administrator. |
 
 The installers bake in the *candidate* install locations even when
@@ -123,6 +123,13 @@ AG_DIRS="/path/to/antigravity" bash install.sh
 # Windows
 $env:AG_DIRS = "C:\path\to\antigravity"; .\install.ps1
 ```
+
+A relative `AG_DIRS` entry is resolved against the directory the installer
+was run from on both platforms, since the background runner does not start
+there. Paths containing spaces or shell metacharacters (`$`, quotes,
+backticks) are quoted into the generated runner; afterwards the installer
+sanity-checks it with `bash -n` and fails loudly rather than installing a
+script that would silently patch the wrong place.
 
 ## Checking it worked
 
@@ -273,7 +280,7 @@ backups remain next to the binaries, so you can reinstall and retry with
 - If Antigravity is installed system-wide under `Program Files`
   instead of per-user, both the initial patch and the Scheduled Task
   need to run elevated (Run as Administrator) to write there.
-- **The three `.ps1` files must stay pure ASCII.** Windows 11's default
+- **The four `.ps1` files must stay pure ASCII.** Windows 11's default
   shell is Windows PowerShell 5.1, not the `pwsh` 7+ used to develop
   and test this repo — and 5.1 decodes a script file with no byte-order
   mark using the system ANSI code page, not UTF-8. A single em dash
@@ -321,8 +328,11 @@ Neither needs anything beyond Python 3.7+/PowerShell 7+ — no test
 framework dependency. `.github/workflows/test.yml` runs both on real
 Linux, macOS *and Windows* GitHub-hosted runners on every push, plus a
 check that `install.sh`'s and `install.ps1`'s embedded copies of the
-core scripts haven't drifted from the standalone files they're kept in
-sync with, and that all four version strings agree.
+core scripts, plus the standalone systemd units, haven't drifted from
+what the installers generate, and that all four version strings agree.
+The suite also covers `AG_DIRS` quoting (`%q` + `bash -n`), relative
+root resolution, the generated `.path` unit, and the launchd plist via
+stubbed platform commands.
 
 ## Risks, honestly
 
@@ -365,8 +375,10 @@ ever makes a network request of its own.
 - `uninstall.sh` / `uninstall.ps1` — remove the background
   service/task, optionally reverting the patch with `--restore`/`-Restore`.
 - `ag-patch.service`, `ag-patch.path`, `ag-patch.timer` — the three
-  systemd user units, kept at the repo root (also embedded in
-  `install.sh` directly; kept standalone here for readability).
+  systemd user units, kept at the repo root for readability. The service
+  and timer are embedded in `install.sh`; the `.path` unit is generated
+  from the resolved roots (defaults plus `AG_DIRS`), and its default
+  output matches the committed `ag-patch.path` (checked in CI/tests).
 - `.github/workflows/test.yml` — CI across Linux, macOS and Windows.
 - `AGENTS.md` — contributor/agent instructions: scope, embedding rules,
   verification commands, and style constraints.
