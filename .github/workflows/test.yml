@@ -56,7 +56,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS adds no distinct PowerShell 7 coverage here; the real
+        # macOS-specific path (codesign/xattr) is covered by python-core.
+        # Keeping macOS out avoids starving that job on a shared runner.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -259,7 +262,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Parsing is OS-independent; Windows 5.1 behavior is covered by
+        # windows-powershell-51, and macOS is covered by python-core.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
