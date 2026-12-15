@@ -57,7 +57,10 @@ function Invoke-Core {
     if ($StatusFlag) { $params["Status"] = $true }
     if ($ForceFlag) { $params["Force"] = $true }
     if ($NoKillFlag) { $params["NoKill"] = $true }
-    $out = & $CorePath @params *>&1 | Out-String
+    # Out-String's default width follows the host console. Windows PowerShell
+    # 5.1 wraps long log lines on a narrow CI console, which splits the exact
+    # substrings these assertions look for; capture unwrapped text instead.
+    $out = & $CorePath @params *>&1 | Out-String -Width 4096
     $global:LASTEXITCODE = $LASTEXITCODE
     return $out
 }
@@ -325,9 +328,9 @@ Remove-Item -Recurse -Force $dir
 $dir = New-ScratchDir
 $file = Join-Path $dir "agy.exe"
 New-FakePE -Path $file -Payload "ineligible"
-$out = & $CorePath -Roots @($dir, $file) *>&1 | Out-String
+$out = & $CorePath -Roots @($dir, $file) *>&1 | Out-String -Width 4096
 Assert-True ($out -match "patched 1 file") "overlap: patch counts the file once"
-$out = & $CorePath -Roots @($dir, $file) -Restore *>&1 | Out-String
+$out = & $CorePath -Roots @($dir, $file) -Restore *>&1 | Out-String -Width 4096
 Assert-True ($out -match "restored 1 file") "overlap: restore counts the file once"
 Remove-Item -Recurse -Force $dir
 
@@ -347,7 +350,7 @@ Assert-True ($out -match "restored original") "bracket path: restore works"
 Remove-Item -Recurse -Force -LiteralPath $dir
 
 # --- Version flag ---
-$out = & $CorePath -Version *>&1 | Out-String
+$out = & $CorePath -Version *>&1 | Out-String -Width 4096
 Assert-True ($out -match "ag_patch \d+\.\d+\.\d+") "version: prints a semver-looking string"
 
 # --- No roots given at all ($Roots is $null) is a usage error ---
@@ -364,7 +367,7 @@ Remove-Item -Recurse -Force $dir
 
 # --- -Roots explicitly an empty array is NOT an error (legitimate
 #     "nothing installed yet" state, e.g. from the generated runner) ---
-$out = & $CorePath -Roots @() *>&1 | Out-String
+$out = & $CorePath -Roots @() *>&1 | Out-String -Width 4096
 $exitCode = $LASTEXITCODE
 Assert-Equal 0 $exitCode "no-roots (empty array): exits with code 0, not an error"
 Assert-True ($out -match "not found") "no-roots (empty array): reported as INFO, not usage error"

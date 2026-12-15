@@ -158,12 +158,24 @@ jobs:
 
           .\uninstall.ps1 -Restore
           $code = $LASTEXITCODE
-          if ($code -ne 3) { throw "uninstall.ps1 -Restore exited $code, expected 3 for a refused restore" }
-          if (Test-Path "$env:LOCALAPPDATA\AGPatch") { throw "AGPatch install dir still exists after uninstall" }
-          if (-not (Test-Path $backup)) { throw "a refused restore must leave the backup in place" }
+          if ($code -ne 3) {
+            Write-Host "::error::uninstall.ps1 -Restore exited $code, expected 3"
+            throw "uninstall.ps1 -Restore exited $code, expected 3 for a refused restore"
+          }
+          if (Test-Path "$env:LOCALAPPDATA\AGPatch") {
+            Write-Host "::error::AGPatch install dir still exists after uninstall -Restore"
+            throw "AGPatch install dir still exists after uninstall"
+          }
+          if (-not (Test-Path $backup)) {
+            Write-Host "::error::a refused restore removed the backup"
+            throw "a refused restore must leave the backup in place"
+          }
           $text = [System.Text.Encoding]::GetEncoding("ISO-8859-1").GetString(
             [System.IO.File]::ReadAllBytes($fake))
-          if (-not $text.Contains("ineligible v2")) { throw "a refused restore overwrote the newer binary" }
+          if (-not $text.Contains("ineligible v2")) {
+            Write-Host "::error::a refused restore overwrote the newer binary"
+            throw "a refused restore overwrote the newer binary"
+          }
           Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA "agy")
       - name: Scheduled Task and install dir are gone
         shell: powershell

@@ -17,13 +17,11 @@ $RunnerPath = Join-Path $InstallDir "ag-patch-run.ps1"
 # instance too; Unregister-ScheduledTask does not terminate one.
 Stop-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false
-if (Get-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue) {
-    # Still present: either the cmdlet path is access-denied on this
-    # account (the same restriction install.ps1 may have hit), or it
-    # was registered via the schtasks.exe fallback in the first place.
-    # schtasks.exe works for a per-user task either way.
-    schtasks.exe /Delete /TN "AGPatch" /F | Out-Null
-}
+# Always try the schtasks fallback too. Get-ScheduledTask can return
+# nothing on the same accounts where Unregister-ScheduledTask is denied,
+# so using it as the gate left the task behind; /Delete is idempotent.
+schtasks.exe /Delete /TN "AGPatch" /F 2>$null | Out-Null
+Start-Sleep -Milliseconds 500
 Write-Host "Removed Scheduled Task: AGPatch"
 
 $RestoreExit = 0
@@ -52,7 +50,13 @@ if ($Restore) {
     }
 }
 
-Remove-Item -Recurse -Force -LiteralPath $InstallDir -ErrorAction SilentlyContinue
+# Retry briefly: Windows/Defender can keep a just-closed script or log
+# handle open for a moment even after the runner has exited.
+for ($i = 0; $i -lt 3; $i++) {
+    Remove-Item -Recurse -Force -LiteralPath $InstallDir -ErrorAction SilentlyContinue
+    if (-not (Test-Path -LiteralPath $InstallDir)) { break }
+    Start-Sleep -Milliseconds 500
+}
 if (Test-Path -LiteralPath $InstallDir) {
     Write-Host "Warning: could not fully remove %LOCALAPPDATA%\AGPatch (files may be in use)."
 } else {

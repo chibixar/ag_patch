@@ -60,7 +60,7 @@ if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"

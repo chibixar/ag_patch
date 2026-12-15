@@ -41,7 +41,7 @@ param(
     [switch]$Version
 )
 
-$AgPatchVersion = "2.2.3"
+$AgPatchVersion = "2.2.4"
 if ($Version) {
     Write-Host "ag_patch $AgPatchVersion"
     exit 0
