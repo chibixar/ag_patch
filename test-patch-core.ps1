@@ -69,6 +69,7 @@ New-FakePE -Path $file -Payload "ineligible_tiers and ineligible stuff"
 $originalBytes = [System.IO.File]::ReadAllBytes($file)
 
 Invoke-Core -RootPath $dir | Out-Null
+Assert-Equal 0 $LASTEXITCODE "fresh patch: exits with code 0"
 
 $patchedBytes = [System.IO.File]::ReadAllBytes($file)
 Assert-Equal $originalBytes.Length $patchedBytes.Length "fresh patch: file length unchanged"
@@ -304,6 +305,20 @@ Assert-Equal 3 $LASTEXITCODE "legacy restore: unknown binary exits with code 3"
 $out = Invoke-Core -RootPath $dir -RestoreFlag -ForceFlag
 Assert-True ($out -match "restored original") "legacy restore: -Force overrides the refusal"
 Assert-True ([System.Linq.Enumerable]::SequenceEqual($original, [System.IO.File]::ReadAllBytes($file))) "legacy restore: -Force restores the original"
+Remove-Item -Recurse -Force $dir
+
+# --- Legacy restore (no sidecar): refuses a non-PE target instead of clobbering it ---
+$dir = New-ScratchDir
+$file = Join-Path $dir "agy.exe"
+New-FakePE -Path $file -Payload "ineligible v1"
+Invoke-Core -RootPath $dir | Out-Null
+Remove-Item -Force "$file.ag-patched"
+Set-Content -Path $file -Value "inexigible but not a PE file" -Encoding ASCII
+$out = Invoke-Core -RootPath $dir -RestoreFlag
+Assert-True ($out -match "not a recognized binary") "legacy restore: refuses a non-PE target"
+Assert-Equal 3 $LASTEXITCODE "legacy restore: non-PE target exits with code 3"
+$text = Get-Content -Path $file -Raw
+Assert-True $text.Contains("not a PE file") "legacy restore: non-PE target left untouched"
 Remove-Item -Recurse -Force $dir
 
 # --- Overlapping roots (directory + file inside it) are processed once ---

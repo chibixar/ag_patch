@@ -3,7 +3,7 @@
 ## Project
 
 `ag_patch` rewrites the ASCII field name `ineligible` to `inexigible` in
-Antigravity's client binaries (same length, so byte offsets do not move).
+ag's client binaries (same length, so byte offsets do not move).
 It targets Linux, macOS, and Windows, and installs a background
 re-patch mechanism so vendor updates are picked up automatically.
 
@@ -64,8 +64,16 @@ Notes:
 
 - A patch writes `<file>.ag-original` before editing and
   `<file>.ag-patched` with the SHA-256 of the bytes actually written.
+  Internal backup/temp/sidecar writes use freshly created sibling temp
+  files and atomic replacement so planted symlinks/reparse points are
+  not followed and overlapping runs do not collide on fixed temp names.
+  The hash is recorded only after any macOS re-signing step, since
+  `codesign` rewrites the binary; a stale pre-resign hash would make
+  restore falsely refuse a normal patched file.
 - `SKIP_SUFFIXES` / the PowerShell equivalent must always exclude
   `.ag-original`, `.ag-patch.tmp`, `.ag-restore.tmp`, and `.ag-patched`.
+  Apply the suffix check to the resolved path too: a symlink with an
+  innocuous name must not smuggle a backup/temp/sidecar in as a target.
 - Restore must refuse to overwrite a binary that changed after patching
   (exit code `3` when any file is refused or fails). A missing target is
   safe to recreate from its backup. Restore must be idempotent: a repeat
@@ -78,7 +86,10 @@ Notes:
   tell an incomplete restore from success; `uninstall.sh` invokes the
   runner through `bash` so a lost exec bit cannot block restore.
 - Restore should stream the backup and preserve the target's mode,
-  ownership, and POSIX xattrs when the target still exists.
+  ownership, and POSIX xattrs when the target still exists. Apply
+  ownership before mode so a `chown` cannot silently clear setuid/setgid
+  bits. Refuse (do not attempt) a target that exists but is not a regular
+  file, and never hash or open a FIFO/device as part of a guard.
 - Explicit backup/temp/sidecar paths must never be patch targets, and a
   root that is a symlink to a directory must be traversed, not treated
   as a single file. A symlinked backup must restore its own target.
@@ -89,23 +100,33 @@ Notes:
 - Windows filesystem access must use `-LiteralPath` (or .NET APIs),
   because `[` and `]` are legal filename characters but wildcards for
   `-Path`. Candidate loops must cheaply check the 2-byte `MZ` header
-  before loading a file into memory.
+  before loading a file into memory, and must skip nested reparse-point
+  files so a file symlink cannot bypass the backup suffix checks.
 - The macOS launchd agent must never `WatchPaths` the install dir or
   anything under it (the runner writes its log and pause marker there),
-  or every run retriggers the watcher. The generated systemd `.path` unit
-  must apply the same exclusion and must be built from the resolved roots
-  (defaults plus `AG_DIRS`), not a hardcoded list; its default output must
-  match the committed `ag-patch.path`. Windows must disable/stop the
-  scheduled task before restoring.
+  or every run retriggers the watcher. Resolve both the root and the
+  install dir physically before comparing them, so a symlinked alias of
+  the install dir cannot bypass the exclusion. The generated systemd
+  `.path` unit must apply the same exclusion and must be built from the
+  resolved roots (defaults plus `AG_DIRS`), not a hardcoded list; its
+  default output must match the committed `ag-patch.path`. Windows must
+  disable/stop the scheduled task before restoring; `uninstall.sh` must
+  stop a running
+  `ag-patch.service` before restoring (disabling the path/timer does not
+  terminate an in-flight oneshot run).
 - `AG_DIRS` entries must be absolute before they reach the background
   runner (resolve relative entries at install time), and the generated
   runner must be shell-quoted (`%q` on POSIX) and pass `bash -n` before the
-  installer reports success. Duplicate roots are processed once. The
-  generated systemd service must quote `ExecStart` for spaces in `$HOME`.
+  installer reports success. Bake the absolute `python3` path into the
+  runner: systemd/launchd start with a minimal `PATH`. Runtime log
+  rotation must use a unique temp file, never a fixed sibling name that
+  could be a planted symlink or collide with an overlapping run. Duplicate
+  roots are processed once. The generated systemd service must quote
+  `ExecStart` for spaces in `$HOME`.
 - `--pause` / `-Pause` creates `<install dir>/paused`; background and
-  plain runs skip while it exists. `--status`, `--restore`, and
-  `--dry-run` still work. `--resume` / `-Resume` removes the marker and
-  runs a normal patch pass.
+  plain runs skip while it exists. `--status`, `--restore`, `--dry-run`,
+  `--version`, `-h`/`--help` still work. `--resume` / `-Resume` removes
+  the marker and runs a normal patch pass.
 - `--status`/`-Status` reports `PATCHED`, `UNPATCHED`, or `UNKNOWN` and
   must not write anything.
 

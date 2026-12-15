@@ -14,13 +14,13 @@
 #
 # What this does:
 #   1. Writes the patcher to a stable location under your home directory.
-#   2. Runs an initial patch pass against the directories Antigravity is
+#   2. Runs an initial patch pass against the directories ag is
 #      normally installed in.
 #   3. Registers a background re-patch mechanism (systemd on Linux,
-#      launchd on macOS) so future Antigravity updates get re-patched
+#      launchd on macOS) so future ag updates get re-patched
 #      automatically, without you doing anything by hand again.
 #
-# Nothing here needs root/sudo as long as Antigravity itself is installed
+# Nothing here needs root/sudo as long as ag itself is installed
 # per-user (the default). If it's installed system-wide (e.g. under
 # /opt on Linux), see the README for the one extra step that needs sudo.
 
@@ -36,7 +36,7 @@ echo "Detected OS: $OS"
 
 mkdir -p "$INSTALL_DIR" "$BIN_DIR"
 
-if ! command -v python3 >/dev/null 2>&1; then
+if ! PYTHON_BIN="$(type -P python3)" || [ -z "$PYTHON_BIN" ]; then
   echo "python3 is required but not found."
   if [ "$OS" = "Darwin" ]; then
     echo "Install it with: xcode-select --install   (or: brew install python3)"
@@ -45,6 +45,16 @@ if ! command -v python3 >/dev/null 2>&1; then
   fi
   exit 1
 fi
+
+# Bake the interpreter we just validated into the generated runner. launchd
+# and systemd user services start with a minimal PATH that often omits
+# /opt/homebrew/bin or ~/.local/bin, so a bare `python3` would fail at
+# background run time even though it worked during installation.
+case "$PYTHON_BIN" in
+  /*) ;;
+  *)  PYTHON_BIN="$(cd "$(dirname "$PYTHON_BIN")" && pwd)/$(basename "$PYTHON_BIN")" ;;
+esac
+printf -v PYTHON_Q '%q' "$PYTHON_BIN"
 
 # --- The patcher itself, written out verbatim -------------------------------
 # Kept as its own file (rather than inlined in the service action) so it's
@@ -55,7 +65,7 @@ cat > "$INSTALL_DIR/patch_core.py" <<'PATCH_CORE_PY_EOF'
 """
 ag_patch core patcher (Linux + macOS)
 
-Finds Antigravity's client binaries under the given root directories and
+Finds ag's client binaries under the given root directories and
 rewrites the ASCII field name "ineligible" to "inexigible" (same length,
 so file size and every other byte offset stay untouched). That field is
 what the client uses to decide whether to show an "account/location
@@ -106,13 +116,14 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 if sys.version_info < (3, 7):
     sys.stderr.write("ag_patch requires Python 3.7 or newer\n")
     raise SystemExit(1)
 
-VERSION = "2.2.1"
+VERSION = "2.2.3"
 
 NEEDLE = b"ineligible"
 REPLACEMENT = b"inexigible"
@@ -131,15 +142,23 @@ RESTORE_ERROR = "error"
 # Executable-format magic numbers we accept as "this might be a client
 # binary worth inspecting". Content (the literal NEEDLE) still gates
 # whether anything is actually written.
-MACHO_MAGICS = (
+MACHO_THIN_MAGICS = (
     b"\xfe\xed\xfa\xce",  # Mach-O 32-bit, big-endian
     b"\xce\xfa\xed\xfe",  # Mach-O 32-bit, little-endian
     b"\xfe\xed\xfa\xcf",  # Mach-O 64-bit, big-endian
     b"\xcf\xfa\xed\xfe",  # Mach-O 64-bit, little-endian
-    b"\xca\xfe\xba\xbe",  # Mach-O universal/fat (FAT_MAGIC) — always
-                          # big-endian on disk, no byte-swapped variant
+)
+# FAT_MAGIC/FAT_MAGIC_64 are big-endian on disk. The same 32-bit
+# cafebabe prefix is also Java's class-file magic, so the header must be
+# checked too: a Java class stores its version (>= 45) where a fat
+# Mach-O stores a small architecture count. Without that check a loose
+# .class file containing "ineligible" in its constant pool would be
+# corrupted by the patcher.
+MACHO_FAT_MAGICS = (
+    b"\xca\xfe\xba\xbe",  # Mach-O universal/fat (FAT_MAGIC)
     b"\xca\xfe\xba\xbf",  # Mach-O universal/fat, 64-bit (FAT_MAGIC_64)
 )
+_MAX_FAT_ARCHS = 32
 
 _LEVEL_COLORS = {"INFO": "\033[32m", "WARN": "\033[33m", "ERROR": "\033[31m"}
 _RESET = "\033[0m"
@@ -178,8 +197,13 @@ def _log(level: str, msg: str, stream=None) -> None:
 def looks_like_binary(data: bytes) -> bool:
     if data[:4] == b"\x7fELF":
         return True
-    if data[:4] in MACHO_MAGICS:
+    if data[:4] in MACHO_THIN_MAGICS:
         return True
+    if data[:4] in MACHO_FAT_MAGICS:
+        if len(data) < 8:
+            return False
+        nfat = int.from_bytes(data[4:8], "big")
+        return 1 <= nfat <= _MAX_FAT_ARCHS
     return False
 
 
@@ -188,7 +212,7 @@ def enclosing_app_bundle(path: str):
     '.app', or None. Used only to know what to re-sign on macOS."""
     cur = os.path.dirname(os.path.abspath(path))
     for _ in range(12):
-        if cur.endswith(".app"):
+        if cur.lower().endswith(".app"):
             return cur
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -222,7 +246,7 @@ def resign_file(path: str) -> bool:
         try:
             r = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             return r.returncode == 0
-        except FileNotFoundError:
+        except (OSError, subprocess.SubprocessError):
             return False
 
     if run(True):
@@ -244,7 +268,7 @@ def strip_quarantine(bundle_path: str) -> bool:
             check=False,
         )
         return r.returncode == 0
-    except FileNotFoundError:
+    except (OSError, subprocess.SubprocessError):
         return False  # xattr not present; nothing more we can do here
 
 
@@ -274,11 +298,16 @@ def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
 
     `seen`, when given, is a set of already-yielded paths shared across
     calls so overlapping roots (a directory plus a file inside it, or two
-    aliases) do not process the same file twice.
+    aliases) do not process the same file twice. When omitted, a fresh
+    set is used for this walk so aliases inside a single root are also
+    counted once.
     """
+    if not root:
+        return  # never treat an empty root as the current directory
+    if seen is None:
+        seen = set()
+
     def claim(path):
-        if seen is None:
-            return True
         if path in seen:
             return False
         seen.add(path)
@@ -291,6 +320,8 @@ def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
         # directory, not yielded as a single "file".
         walk_root = real_root
     elif os.path.isfile(real_root):
+        # A symlink whose name looks harmless but which resolves to a
+        # backup/temp/sidecar must not bypass SKIP_SUFFIXES.
         if include_backups and os.path.basename(root).endswith(".ag-original"):
             # Strip the suffix from the path the caller gave us before
             # resolving: resolving a symlinked backup first would lose the
@@ -299,7 +330,8 @@ def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
             if claim(target):
                 yield target
             return
-        if os.path.basename(root).endswith(SKIP_SUFFIXES):
+        if (os.path.basename(root).endswith(SKIP_SUFFIXES)
+                or os.path.basename(real_root).endswith(SKIP_SUFFIXES)):
             # An explicit backup/temp/sidecar root is not a patch target.
             return
         if claim(real_root):
@@ -309,7 +341,7 @@ def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
         # Nonexistent, dangling-symlink, FIFO, device, etc. Reading a FIFO
         # would block forever, so only regular files ever get this far.
         return
-    # followlinks=True is intentional (Antigravity installs can live behind
+    # followlinks=True is intentional (ag installs can live behind
     # symlinks), but without tracking directory identity a symlink cycle
     # makes os.walk recurse forever. (dev, ino) identifies a directory even
     # when reached through a different path.
@@ -338,7 +370,15 @@ def iter_candidate_files(root: str, include_backups: bool = False, seen=None):
                 continue
             if name.endswith(SKIP_SUFFIXES):
                 continue
+            if not os.path.isfile(os.path.join(dirpath, name)):
+                # Skip FIFOs, devices, sockets, and stale symlinks before
+                # resolving: opening a FIFO blocks forever.
+                continue
             path = os.path.realpath(os.path.join(dirpath, name))
+            if os.path.basename(path).endswith(SKIP_SUFFIXES):
+                # A harmless-looking symlink pointing at one of our own
+                # backup/temp/sidecar files must not be treated as a target.
+                continue
             if claim(path):
                 yield path
 
@@ -385,17 +425,61 @@ def _copy_xattrs(src: str, dst: str) -> None:
             pass  # not permitted for this xattr; keep the rest
 
 
-def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
+def _new_temp(path: str, suffix: str):
+    directory = os.path.dirname(path) or "."
+    prefix = "." + os.path.basename(path)[:40] + "."
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=directory)
+    return os.fdopen(fd, "wb"), tmp
+
+
+def _remove_quietly(path) -> None:
+    if path is None:
+        return
     try:
-        fh = open(path, "rb")
+        os.remove(path)
     except OSError:
+        pass
+
+
+def _file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _open_regular_read(path: str):
+    # O_NONBLOCK keeps a path swapped to a FIFO between stat and open from
+    # blocking this process forever; the fstat check then rejects it.
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb"), st
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
+    opened = _open_regular_read(path)
+    if opened is None:
         return False
+    fh, fst = opened
 
     mm = None
     try:
         try:
-            size = os.fstat(fh.fileno()).st_size
-            if size < len(NEEDLE) or not looks_like_binary(fh.read(4)):
+            size = fst.st_size
+            if size < len(NEEDLE) or not looks_like_binary(fh.read(8)):
                 return False
             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
         except (OSError, ValueError):
@@ -409,23 +493,38 @@ def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
             _log("INFO", f"would patch {count} occurrence(s): {path}")
             return True
 
-        st = os.stat(path)
+        st = fst
         mode = stat.S_IMODE(st.st_mode)
 
         backup = path + ".ag-original"
+        backup_tmp = None
         try:
-            with open(backup, "wb") as bf:
+            bf, backup_tmp = _new_temp(backup, ".ag-patch.tmp")
+            try:
                 _copy_mm_range(bf, mm, 0, size)
+            finally:
+                bf.close()
+            try:
+                os.chown(backup_tmp, st.st_uid, st.st_gid)
+            except (OSError, AttributeError):
+                pass
+            _copy_xattrs(path, backup_tmp)
+            # Keep the backup readable even if the vendor binary was not.
+            os.chmod(backup_tmp, mode | stat.S_IRUSR)
+            os.replace(backup_tmp, backup)
+            backup_tmp = None
         except OSError as e:
             _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
+            _remove_quietly(backup_tmp)
             return False
 
         # Stream the patched output instead of building data.replace(...) in
         # memory; scan the mapping again rather than keeping an offset list.
-        tmp = path + ".ag-patch.tmp"
+        tmp = None
         hasher = hashlib.sha256()
         try:
-            with open(tmp, "wb") as tf:
+            tf, tmp = _new_temp(path, ".ag-patch.tmp")
+            try:
                 prev = 0
                 search = 0
                 while True:
@@ -440,33 +539,33 @@ def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
                     search = prev
                 if prev < size:
                     _copy_mm_range(tf, mm, prev, size, hasher)
-            os.chmod(tmp, mode)
+            finally:
+                tf.close()
             try:
                 os.chown(tmp, st.st_uid, st.st_gid)
             except (OSError, AttributeError):
                 pass
             _copy_xattrs(path, tmp)
+            # chown clears any setuid/setgid bits the vendor set, so apply
+            # the exact mode only afterwards.
+            os.chmod(tmp, mode)
+            try:
+                now = os.stat(path)
+            except OSError:
+                now = None
+            if now is None or _file_identity(now) != _file_identity(fst):
+                _log("WARN", f"skip: {path}: file changed while patching; "
+                              "leaving the current file alone", sys.stderr)
+                _remove_quietly(tmp)
+                return False
             os.replace(tmp, path)
+            tmp = None
         except OSError as e:
             _log("WARN", f"skip: {path}: {_explain_write_error(path, e)}", sys.stderr)
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            _remove_quietly(tmp)
             return False
 
         _log("INFO", f"patched {count} occurrence(s): {path}")
-
-        # Record what we actually wrote so a later --restore can tell "this is
-        # still my patched file" from "the vendor replaced it since". A sidecar
-        # hash is used instead of mtimes because the patched file is naturally
-        # written a moment after its backup, so mtime alone cannot distinguish
-        # a normal patched file from a stale backup after an update.
-        try:
-            with open(path + ".ag-patched", "w", encoding="ascii") as mf:
-                mf.write(hasher.hexdigest() + "\n")
-        except OSError:
-            pass  # best effort; restore falls back to a content check below
 
         if do_resign and sys.platform == "darwin":
             if not resign_file(path):
@@ -474,6 +573,38 @@ def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
             bundle = enclosing_app_bundle(path)
             if bundle and not strip_quarantine(bundle):
                 _log("WARN", f"could not strip quarantine flag (xattr unavailable or failed): {bundle}")
+
+        # Record what we actually wrote so a later --restore can tell "this is
+        # still my patched file" from "the vendor replaced it since". A sidecar
+        # hash is used instead of mtimes because the patched file is naturally
+        # written a moment after its backup, so mtime alone cannot distinguish
+        # a normal patched file from a stale backup after an update. On macOS
+        # codesign rewrites the binary, so the hash must come after re-signing
+        # or the restore guard would wrongly think the file changed.
+        if do_resign and sys.platform == "darwin":
+            try:
+                digest = _sha256_file(path)
+            except OSError:
+                digest = None
+        else:
+            digest = hasher.hexdigest()
+        marker = path + ".ag-patched"
+        if digest is not None:
+            marker_tmp = None
+            try:
+                mf, marker_tmp = _new_temp(marker, ".ag-patch.tmp")
+                with mf:
+                    mf.write((digest + "\n").encode("ascii"))
+                os.replace(marker_tmp, marker)
+                marker_tmp = None
+            except OSError:
+                _remove_quietly(marker_tmp)
+                # Do not leave an older sidecar behind to poison restore;
+                # without one it falls back to the legacy content check.
+                _remove_quietly(marker)
+        else:
+            # Never leave a stale pre-resign sidecar behind to poison restore.
+            _remove_quietly(marker)
 
         return True
     finally:
@@ -483,8 +614,12 @@ def patch_one(path: str, do_resign: bool, dry_run: bool = False) -> bool:
 
 
 def _sha256_file(path: str) -> str:
+    opened = _open_regular_read(path)
+    if opened is None:
+        raise OSError(f"not a regular file: {path}")
+    fh = opened[0]
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with fh:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -496,6 +631,8 @@ def _same_file_bytes(a: str, b: str) -> bool:
     # byte-identical to its backup, which is already the desired state and
     # must not be reported as a stale-backup refusal.
     try:
+        if not os.path.isfile(a) or not os.path.isfile(b):
+            return False
         if os.path.getsize(a) != os.path.getsize(b):
             return False
         return _sha256_file(a) == _sha256_file(b)
@@ -506,8 +643,11 @@ def _same_file_bytes(a: str, b: str) -> bool:
 def _file_contains(path: str, needle: bytes) -> bool:
     # Streaming search used only for the legacy (no-sidecar) restore check,
     # so this never loads a whole binary into memory.
+    opened = _open_regular_read(path)
+    if opened is None:
+        return False
     try:
-        with open(path, "rb") as fh:
+        with opened[0] as fh:
             overlap = b""
             while True:
                 chunk = fh.read(1024 * 1024)
@@ -529,6 +669,14 @@ def restore_one_with_status(path: str, force: bool = False) -> str:
     if not os.path.isfile(backup):
         return RESTORE_NONE
 
+    # Never open, hash, or replace a FIFO/device/directory target (or a
+    # symlink to one): reading would block and replacing would destroy it.
+    # --force is about stale backups, not about file types.
+    if os.path.exists(path) and not os.path.isfile(path):
+        _log("WARN", f"refusing to restore: {path}: target is not a regular file",
+             sys.stderr)
+        return RESTORE_REFUSED
+
     # Refuse to overwrite a binary that changed after we patched it: that
     # almost always means the vendor shipped an update, and restoring our
     # old backup over it would silently downgrade/corrupt it. A missing
@@ -537,11 +685,16 @@ def restore_one_with_status(path: str, force: bool = False) -> str:
     marker = path + ".ag-patched"
     if not force and os.path.exists(path):
         if os.path.isfile(marker):
-            try:
-                with open(marker, "r", encoding="ascii") as mf:
-                    expected = mf.read().strip()
-            except OSError:
-                expected = ""
+            expected = ""
+            opened = _open_regular_read(marker)
+            if opened is not None:
+                try:
+                    with opened[0] as mf:
+                        expected = mf.read().decode("ascii").strip()
+                except (OSError, ValueError):
+                    # UnicodeDecodeError included: a corrupted sidecar is not
+                    # a reason to crash the whole restore.
+                    expected = ""
             try:
                 actual = _sha256_file(path)
             except OSError:
@@ -585,34 +738,76 @@ def restore_one_with_status(path: str, force: bool = False) -> str:
         st = os.stat(path)
     except OSError:
         st = None
-    mode = stat.S_IMODE(st.st_mode) if st is not None else 0o755
+    metadata_src = path
+    if st is not None:
+        mode = stat.S_IMODE(st.st_mode)
+        owner = (st.st_uid, st.st_gid)
+    else:
+        try:
+            bst = os.stat(backup)
+        except OSError:
+            bst = None
+        if bst is not None and stat.S_ISREG(bst.st_mode):
+            metadata_src = backup
+            owner = (bst.st_uid, bst.st_gid)
+            mode = stat.S_IMODE(bst.st_mode)
+            if not mode & 0o111:
+                # Older backups were created with the default umask mode, so
+                # keep the historical executable default for those.
+                mode = 0o755
+        else:
+            owner = None
+            mode = 0o755
 
     # Stream the backup instead of materializing it in memory: backups are
     # full copies of the binaries, which can be hundreds of MB. Metadata is
-    # copied from the current target when it still exists, matching the
-    # patch path's mode/chown/xattr behavior.
-    tmp = path + ".ag-restore.tmp"
+    # copied from the current target when it still exists, or from the
+    # backup when recreating a deleted target.
+    tmp = None
     try:
-        with open(backup, "rb") as bf, open(tmp, "wb") as tf:
-            while True:
-                chunk = bf.read(_COPY_CHUNK)
-                if not chunk:
-                    break
-                tf.write(chunk)
-        os.chmod(tmp, mode)
-        if st is not None:
+        opened = _open_regular_read(backup)
+        if opened is None:
+            raise OSError(f"not a regular file: {backup}")
+        bf = opened[0]
+        try:
+            tf, tmp = _new_temp(path, ".ag-restore.tmp")
             try:
-                os.chown(tmp, st.st_uid, st.st_gid)
+                while True:
+                    chunk = bf.read(_COPY_CHUNK)
+                    if not chunk:
+                        break
+                    tf.write(chunk)
+            finally:
+                tf.close()
+        finally:
+            bf.close()
+        if owner is not None:
+            try:
+                os.chown(tmp, owner[0], owner[1])
             except (OSError, AttributeError):
                 pass
-            _copy_xattrs(path, tmp)
+        _copy_xattrs(metadata_src, tmp)
+        # chown clears setuid/setgid, so restore the exact mode afterwards.
+        os.chmod(tmp, mode)
+        if st is None:
+            appeared = os.path.exists(path)
+        else:
+            try:
+                now = os.stat(path)
+            except OSError:
+                now = None
+            appeared = (now is None or not stat.S_ISREG(now.st_mode)
+                        or _file_identity(now) != _file_identity(st))
+        if appeared:
+            _log("WARN", f"refusing to restore: {path}: target changed during "
+                          "the restore; leaving the current file alone", sys.stderr)
+            _remove_quietly(tmp)
+            return RESTORE_REFUSED
         os.replace(tmp, path)
+        tmp = None
     except OSError as e:
         _log("WARN", f"skip restore: {path}: {_explain_write_error(path, e)}", sys.stderr)
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        _remove_quietly(tmp)
         return RESTORE_ERROR
 
     _log("INFO", f"restored original: {path}")
@@ -630,16 +825,16 @@ def restore_one(path: str, force: bool = False) -> bool:
 def status_one(path: str):
     """Return a dict describing this candidate file's state, or None
     if it isn't a recognized binary at all (nothing to report)."""
-    try:
-        fh = open(path, "rb")
-    except OSError:
+    opened = _open_regular_read(path)
+    if opened is None:
         return None
+    fh, fst = opened
 
     mm = None
     try:
         try:
-            size = os.fstat(fh.fileno()).st_size
-            if size < 4 or not looks_like_binary(fh.read(4)):
+            size = fst.st_size
+            if size < 4 or not looks_like_binary(fh.read(8)):
                 return None
             mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
             if mm.find(NEEDLE) != -1:
@@ -693,7 +888,7 @@ def walk_status(root: str, out: list, seen=None) -> None:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="patch_core.py",
-        description="Rewrites Antigravity's client-side 'ineligible' field to "
+        description="Rewrites ag's client-side 'ineligible' field to "
                      "'inexigible' in the given binaries/directories.",
     )
     p.add_argument("roots", nargs="*", metavar="ROOT",
@@ -726,6 +921,8 @@ def main(argv):
         unique_roots = []
         seen_roots = set()
         for root in args.roots:
+            if not root:
+                continue  # never treat an empty root as the current directory
             key = os.path.realpath(root)
             if key in seen_roots:
                 continue
@@ -739,7 +936,7 @@ def main(argv):
         # yet" state rather than a usage error. A plain patch with no roots
         # still is a usage error: it is almost certainly a mistake.
         if args.status:
-            _log("INFO", "Antigravity not found under any of the given roots")
+            _log("INFO", "ag not found under any of the given roots")
             return 0
         if args.restore:
             _log("INFO", "nothing to restore (no backups found)")
@@ -815,7 +1012,7 @@ if __name__ == "__main__":
 PATCH_CORE_PY_EOF
 chmod +x "$INSTALL_DIR/patch_core.py"
 
-# --- Where Antigravity normally lives, per OS ------------------------------
+# --- Where ag normally lives, per OS ---------------------------------------
 
 if [ "$OS" = "Darwin" ]; then
   DEFAULT_ROOTS=(
@@ -859,7 +1056,7 @@ if [ -n "${AG_DIRS:-}" ]; then
 fi
 
 # Always bake in the *candidate* roots, even ones that don't exist yet.
-# Antigravity may be installed after ag_patch, so filtering by existence
+# ag may be installed after ag_patch, so filtering by existence
 # here would permanently hide it from the already-installed background
 # runner. patch_core.py already treats a nonexistent root as empty, so
 # keeping them is safe and makes late installs get picked up on the next
@@ -903,10 +1100,10 @@ if [ ${#ROOTS[@]} -gt 0 ]; then
   done
 fi
 if [ "$any_present" = "0" ]; then
-  echo "Antigravity wasn't found in any of the usual locations yet."
+  echo "ag wasn't found in any of the usual locations yet."
   echo "The background service will pick it up automatically once it is"
   echo "installed there. If it will live somewhere else, re-run with:"
-  echo "  AG_DIRS=\"/path/to/antigravity\" bash install.sh"
+  echo "  AG_DIRS=\"/path/to/ag\" bash install.sh"
 fi
 
 # --- Wrapper script the service/agent will actually call -------------------
@@ -942,8 +1139,17 @@ log_runner() {
   printf '[%s] [INFO] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$1" | tee -a "\$LOG_FILE"
 }
 
+mkdir -p "\$(dirname "\$LOG_FILE")"
+
 if [ -f "\$LOG_FILE" ] && [ "\$(wc -c < "\$LOG_FILE" 2>/dev/null || echo 0)" -gt $MAX_LOG_BYTES ]; then
-  tail -n 500 "\$LOG_FILE" > "\$LOG_FILE.tmp" 2>/dev/null && mv "\$LOG_FILE.tmp" "\$LOG_FILE"
+  LOG_TMP="\$(mktemp "\$LOG_FILE.tmp.XXXXXX" 2>/dev/null)" || LOG_TMP=""
+  if [ -n "\$LOG_TMP" ]; then
+    if tail -n 500 "\$LOG_FILE" > "\$LOG_TMP" 2>/dev/null; then
+      mv "\$LOG_TMP" "\$LOG_FILE"
+    else
+      rm -f "\$LOG_TMP"
+    fi
+  fi
 fi
 
 PAUSE=0
@@ -976,7 +1182,7 @@ if [ -f "\$PAUSE_FILE" ] && [ "\$RESUME" != "1" ]; then
   if [ \${#FORWARD[@]} -gt 0 ]; then
     for fwd in "\${FORWARD[@]}"; do
       case "\$fwd" in
-        --status|--restore|--dry-run) ALLOW_RUN=1 ;;
+        --status|--restore|--dry-run|--version|-h|--help) ALLOW_RUN=1 ;;
       esac
     done
   fi
@@ -988,7 +1194,7 @@ fi
 
 EOF
 cat >> "$BIN_DIR/ag-patch-run.sh" <<EOF
-python3 $PATCHER_Q $RESIGN_FLAG \\
+$PYTHON_Q $PATCHER_Q $RESIGN_FLAG \\
 EOF
 if [ ${#ROOTS[@]} -gt 0 ]; then
   for r in "${ROOTS[@]}"; do
@@ -1026,8 +1232,21 @@ echo "Log file: $LOG_FILE"
 # ag-patch.log and rewrites the paused marker there, so a watcher on those
 # paths (possible via AG_DIRS) would retrigger on every run. Defined before
 # the OS branch so both the launchd plist and the systemd path unit use it.
+physical_path() {
+  "$PYTHON_BIN" -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1" 2>/dev/null || printf '%s' "$1"
+}
+
 is_install_path() {
-  case "$1" in
+  local p real_p real_install
+  p="$1"
+  # Resolve symlinks too: AG_DIRS could point at a harmless-looking alias of
+  # the install dir, and watching that would retrigger on every run.
+  real_install="$(physical_path "$INSTALL_DIR")"
+  real_p="$(physical_path "$p")"
+  case "$real_p" in
+    "$real_install"|"$real_install"/*) return 0 ;;
+  esac
+  case "$p" in
     "$INSTALL_DIR"|"$INSTALL_DIR"/*) return 0 ;;
   esac
   return 1
@@ -1058,7 +1277,7 @@ if [ "$OS" = "Darwin" ]; then
   # launchd drops a WatchPaths entry that does not exist at load time, so
   # only existing paths can be listed. Watching the parent directories of
   # the candidate roots lets launchd notice a late install (for example,
-  # /Applications/Antigravity.app appearing) without waiting for the timer.
+  # the expected app bundle appearing) without waiting for the timer.
   # The timer remains the fallback for deeper changes and for directories
   # that do not exist yet (e.g. ~/Applications on a fresh account).
   WATCH_PATHS=()
@@ -1124,29 +1343,32 @@ PLIST
   GUI_DOMAIN="gui/$(id -u)"
   launchctl bootout "$GUI_DOMAIN/com.agpatch.patch" >/dev/null 2>&1 || true
   launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+  # mktemp in the user's temp dir: predictable names in world-writable /tmp
+  # can be pre-created by another local user or clobbered between retries.
+  LAUNCH_ERR="$(mktemp "${TMPDIR:-/tmp}/ag-launchctl-err.XXXXXX")"
   # bootstrap is the modern subcommand (10.11+) and what current macOS
   # expects; load -w is legacy and kept only as a fallback for the rare
   # session where bootstrap is refused.
-  if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>/tmp/ag-launchctl-err.$$ \
-     || launchctl load -w "$PLIST_PATH" 2>>/tmp/ag-launchctl-err.$$; then
+  if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_PATH" 2>"$LAUNCH_ERR" \
+     || launchctl load -w "$PLIST_PATH" 2>>"$LAUNCH_ERR"; then
     echo
     echo "Installed and loaded launchd agent: com.agpatch.patch"
     echo "It re-patches on login, every 30 minutes, and whenever"
-    echo "Antigravity's install locations change (e.g. after an update)."
+    echo "ag's install locations change (e.g. after an update)."
     echo "Logs: $INSTALL_DIR/ag-patch.log"
     echo "Check status:  launchctl print $GUI_DOMAIN/com.agpatch.patch"
   else
     echo
     echo "The one-time patch above still applied, but launchd refused to"
     echo "load the background agent:"
-    sed 's/^/  /' /tmp/ag-launchctl-err.$$
-    echo "This can happen if Antigravity itself needs App Management"
+    sed 's/^/  /' "$LAUNCH_ERR"
+    echo "This can happen if ag itself needs App Management"
     echo "permission granted to your terminal first (System Settings ->"
     echo "Privacy & Security -> App Management). You can retry by hand"
     echo "later with:"
     echo "  launchctl bootstrap \"$GUI_DOMAIN\" \"$PLIST_PATH\""
   fi
-  rm -f /tmp/ag-launchctl-err.$$
+  rm -f "$LAUNCH_ERR"
 
 else
   UNIT_DIR="$HOME/.config/systemd/user"
@@ -1154,7 +1376,7 @@ else
 
   cat > "$UNIT_DIR/ag-patch.service" <<'SERVICE_EOF'
 [Unit]
-Description=Re-apply the Antigravity ineligible-field patch
+Description=Re-apply the ag ineligible-field patch
 
 [Service]
 Type=oneshot
@@ -1188,7 +1410,7 @@ SERVICE_EOF
 
   cat > "$UNIT_DIR/ag-patch.path" <<PATH_EOF
 [Unit]
-Description=Watch Antigravity's install directory for updates
+Description=Watch ag's install directory for updates
 
 [Path]
 ${SYSTEMD_PATH_LINES}Unit=ag-patch.service
@@ -1199,7 +1421,7 @@ PATH_EOF
 
   cat > "$UNIT_DIR/ag-patch.timer" <<'TIMER_EOF'
 [Unit]
-Description=Periodic fallback re-patch for Antigravity
+Description=Periodic fallback re-patch for ag
 
 [Timer]
 OnBootSec=2min
@@ -1216,11 +1438,12 @@ TIMER_EOF
     exit 0
   fi
 
-  if systemctl --user daemon-reload 2>/tmp/ag-systemctl-err.$$ \
-     && systemctl --user enable --now ag-patch.path ag-patch.timer 2>>/tmp/ag-systemctl-err.$$; then
+  SYSTEMCTL_ERR="$(mktemp "${TMPDIR:-/tmp}/ag-systemctl-err.XXXXXX")"
+  if systemctl --user daemon-reload 2>"$SYSTEMCTL_ERR" \
+     && systemctl --user enable --now ag-patch.path ag-patch.timer 2>>"$SYSTEMCTL_ERR"; then
     echo
     echo "Installed and enabled systemd user units: ag-patch.path, ag-patch.timer"
-    echo "They re-patch whenever Antigravity's install directory changes"
+    echo "They re-patch whenever ag's install directory changes"
     echo "(e.g. after an update), plus every 30 minutes as a safety net."
     echo "Check status:  systemctl --user status ag-patch.path ag-patch.timer"
     echo "Logs:          journalctl --user -u ag-patch.service"
@@ -1229,14 +1452,14 @@ TIMER_EOF
     echo "The one-time patch above still applied, but your systemd user"
     echo "session isn't reachable right now, so the background service"
     echo "could not be enabled:"
-    sed 's/^/  /' /tmp/ag-systemctl-err.$$
+    sed 's/^/  /' "$SYSTEMCTL_ERR"
     echo "This is common in WSL (without systemd enabled), minimal"
     echo "containers, or some SSH sessions. If this is a normal desktop"
     echo "login, try: loginctl enable-linger \$USER, then re-run this"
     echo "installer. You can also just re-run $BIN_DIR/ag-patch-run.sh"
     echo "by hand after updates instead."
   fi
-  rm -f /tmp/ag-systemctl-err.$$
+  rm -f "$SYSTEMCTL_ERR"
 fi
 
 echo

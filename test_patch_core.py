@@ -73,11 +73,21 @@ class TestMagicDetection(TempDirCase):
         self.assertTrue(patch_core.looks_like_binary(bytes([0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1])))
 
     def test_macho_fat_32_detected(self):
-        self.assertTrue(patch_core.looks_like_binary(bytes([0xca, 0xfe, 0xba, 0xbe])))
+        self.assertTrue(patch_core.looks_like_binary(
+            bytes([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 2])))
 
     def test_macho_fat_64_detected(self):
         # FAT_MAGIC_64 — previously missing from an earlier draft of this tool
-        self.assertTrue(patch_core.looks_like_binary(bytes([0xca, 0xfe, 0xba, 0xbf])))
+        self.assertTrue(patch_core.looks_like_binary(
+            bytes([0xca, 0xfe, 0xba, 0xbf, 0, 0, 0, 2])))
+
+    def test_java_class_not_detected(self):
+        # Same 0xCAFEBABE prefix as a fat Mach-O, but major version 52
+        # (Java 8) in the architecture-count slot means it is not Mach-O.
+        self.assertFalse(patch_core.looks_like_binary(
+            bytes([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52])))
+        self.assertFalse(patch_core.looks_like_binary(
+            bytes([0xca, 0xfe, 0xba, 0xbe])))
 
     def test_plain_text_not_detected(self):
         self.assertFalse(patch_core.looks_like_binary(b"MZ\x00\x00"))
@@ -91,6 +101,11 @@ class TestEnclosingBundle(unittest.TestCase):
 
     def test_no_bundle_returns_none(self):
         self.assertIsNone(patch_core.enclosing_app_bundle("/Users/x/.local/bin/agy"))
+
+    def test_uppercase_app_bundle_is_matched(self):
+        p = "/Applications/Antigravity.APP/Contents/MacOS/agy"
+        self.assertEqual(patch_core.enclosing_app_bundle(p),
+                         "/Applications/Antigravity.APP")
 
 
 class TestBasicPatch(TempDirCase):
@@ -127,7 +142,7 @@ class TestBasicPatch(TempDirCase):
         path = self.write("language_server", make_elf(b"ineligible v1"))
         patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
 
-        # Simulate an Antigravity update overwriting the patched binary
+        # Simulate an ag update overwriting the patched binary
         # with a fresh, different pristine build.
         with open(path, "wb") as fh:
             fh.write(make_elf(b"ineligible v2 NEW"))
@@ -152,6 +167,109 @@ class TestBasicPatch(TempDirCase):
         # as a scan target.
         count = patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
         self.assertEqual(count, 0)
+
+    def test_backup_symlink_is_replaced_not_followed(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        victim = self.write("victim", b"do not touch")
+        os.symlink(victim, path + ".ag-original")
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 1)
+        self.assertEqual(read_bytes(victim), b"do not touch")
+        self.assertFalse(os.path.islink(path + ".ag-original"))
+        self.assertIn(patch_core.NEEDLE, read_bytes(path + ".ag-original"))
+
+    def test_temp_symlink_is_replaced_not_followed(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        victim = self.write("victim", b"do not touch")
+        os.symlink(victim, path + ".ag-patch.tmp")
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 1)
+        self.assertEqual(read_bytes(victim), b"do not touch")
+        self.assertFalse(os.path.islink(path))
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
+    def test_long_filename_still_patches(self):
+        path = self.write("a" * 200, make_elf(b"ineligible"))
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 1)
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
+    def test_backup_directory_does_not_block_cleanup_or_patch(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        original = read_bytes(path)
+        backup_dir = path + ".ag-original"
+        os.mkdir(backup_dir)
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 0)
+        self.assertEqual(read_bytes(path), original)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["agy", "agy.ag-original"])
+        self.assertTrue(os.path.isdir(backup_dir))
+
+    def test_sidecar_symlink_is_replaced_not_followed(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        victim = self.write("victim", b"do not touch")
+        os.symlink(victim, path + ".ag-patched")
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 1)
+        self.assertEqual(read_bytes(victim), b"do not touch")
+        self.assertFalse(os.path.islink(path + ".ag-patched"))
+        self.assertTrue(os.path.isfile(path + ".ag-patched"))
+
+
+class TestRaceSafety(TempDirCase):
+    def test_patch_aborts_if_target_changes_while_writing(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        original = read_bytes(path)
+        calls = []
+
+        def mutate_target(src, dst):
+            calls.append(src)
+            if len(calls) == 2:
+                with open(path, "wb") as fh:
+                    fh.write(make_elf(b"ineligible v2 NEW"))
+
+        with mock.patch.object(patch_core, "_copy_xattrs", side_effect=mutate_target):
+            self.assertFalse(patch_core.patch_one(path, do_resign=False))
+
+        self.assertIn(b"v2 NEW", read_bytes(path))
+        self.assertEqual(read_bytes(path + ".ag-original"), original)
+        self.assertFalse(os.path.exists(path + ".ag-patched"))
+        self.assertEqual([n for n in os.listdir(self.tmp) if ".ag-patch.tmp" in n], [])
+
+    def test_restore_aborts_if_target_changes_while_copying(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+
+        vendor = make_elf(b"ineligible v2 NEW")
+
+        def mutate_target(src, dst):
+            if src == path:
+                with open(path, "wb") as fh:
+                    fh.write(vendor)
+
+        with mock.patch.object(patch_core, "_copy_xattrs", side_effect=mutate_target):
+            result = patch_core.restore_one_with_status(path)
+
+        self.assertEqual(result, patch_core.RESTORE_REFUSED)
+        self.assertEqual(read_bytes(path), vendor)
+        self.assertEqual(read_bytes(path + ".ag-original"), original)
+        self.assertTrue(os.path.exists(path + ".ag-patched"))
+        self.assertEqual([n for n in os.listdir(self.tmp) if ".ag-restore.tmp" in n], [])
+
+    def test_restore_aborts_if_target_becomes_non_regular(self):
+        path = self.write("agy", make_elf(b"ineligible v1"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+
+        def replace_with_fifo(src, dst):
+            if src == path:
+                os.remove(path)
+                try:
+                    os.mkfifo(path)
+                except (OSError, AttributeError):
+                    self.skipTest("FIFOs are not supported here")
+
+        with mock.patch.object(patch_core, "_copy_xattrs", side_effect=replace_with_fifo):
+            result = patch_core.restore_one_with_status(path)
+
+        self.assertEqual(result, patch_core.RESTORE_REFUSED)
+        self.assertTrue(stat.S_ISFIFO(os.stat(path).st_mode))
+        self.assertEqual([n for n in os.listdir(self.tmp) if ".ag-restore.tmp" in n], [])
 
 
 class TestLateInstallDiscovery(TempDirCase):
@@ -227,6 +345,116 @@ class TestCandidateIteration(TempDirCase):
         # Reading a FIFO would block forever; iteration must not offer it.
         self.assertEqual(list(patch_core.iter_candidate_files(link)), [])
 
+    def test_fifo_inside_directory_is_not_yielded_and_does_not_hang(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        fifo = os.path.join(self.tmp, "pipe")
+        try:
+            os.mkfifo(fifo)
+        except (OSError, AttributeError):
+            self.skipTest("FIFOs are not supported here")
+
+        self.assertEqual(list(patch_core.iter_candidate_files(self.tmp)),
+                         [os.path.realpath(path)])
+        repo = os.path.dirname(os.path.abspath(__file__))
+        proc = subprocess.run(
+            [sys.executable, os.path.join(repo, "patch_core.py"), self.tmp],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
+    def test_symlink_to_backup_does_not_bypass_skip_suffixes(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        backup = path + ".ag-original"
+        original_backup = read_bytes(backup)
+        link = os.path.join(self.tmp, "harmless")
+        try:
+            os.symlink(backup, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        yielded = list(patch_core.iter_candidate_files(self.tmp))
+        self.assertNotIn(os.path.realpath(backup), yielded)
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 0)
+        self.assertEqual(read_bytes(backup), original_backup)
+
+    def test_single_file_symlink_root_to_backup_is_not_yielded(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        backup = path + ".ag-original"
+        link = os.path.join(self.tmp, "harmless")
+        try:
+            os.symlink(backup, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        self.assertEqual(list(patch_core.iter_candidate_files(link)), [])
+
+    def test_java_class_with_needle_is_not_patched(self):
+        path = self.write("Foo.class",
+                          bytes([0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 52])
+                          + b"\x00" * 20 + b"ineligible", executable=False)
+        original = read_bytes(path)
+        self.assertEqual(patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False), 0)
+        self.assertEqual(read_bytes(path), original)
+
+    def test_empty_root_is_ignored(self):
+        self.write("agy", make_elf(b"ineligible"))
+        self.assertEqual(list(patch_core.iter_candidate_files("")), [])
+
+    def test_symlink_alias_restore_counts_once(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        alias = os.path.join(self.tmp, "alias")
+        try:
+            os.symlink(path, alias)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks are not supported here")
+
+        report = patch_core.walk_restore_report(self.tmp)
+        self.assertEqual(report[patch_core.RESTORE_RESTORED], 1)
+        self.assertEqual(read_bytes(path), original)
+
+    def test_direct_fifo_operations_do_not_hang(self):
+        path = os.path.join(self.tmp, "agy")
+        try:
+            os.mkfifo(path)
+        except (OSError, AttributeError):
+            self.skipTest("FIFOs are not supported here")
+
+        self.assertFalse(patch_core.patch_one(path, do_resign=False))
+        self.assertIsNone(patch_core.status_one(path))
+        self.assertFalse(patch_core._file_contains(path, patch_core.NEEDLE))
+        with self.assertRaises(OSError):
+            patch_core._sha256_file(path)
+        self.assertTrue(stat.S_ISFIFO(os.stat(path).st_mode))
+
+    def test_restore_refuses_fifo_target_without_hanging(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        os.remove(path)
+        try:
+            os.mkfifo(path)
+        except (OSError, AttributeError):
+            self.skipTest("FIFOs are not supported here")
+
+        self.assertEqual(patch_core.restore_one_with_status(path),
+                         patch_core.RESTORE_REFUSED)
+        self.assertTrue(stat.S_ISFIFO(os.stat(path).st_mode))
+
+    def test_corrupted_sidecar_refuses_cleanly(self):
+        path = self.write("agy", make_elf(b"ineligible"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        with open(path + ".ag-patched", "wb") as fh:
+            fh.write(b"\xff\xfe")
+
+        code, _out, err = run_main(["--restore", self.tmp])
+        self.assertEqual(code, 3)
+        self.assertIn("refusing to restore", err)
+        self.assertIn(patch_core.REPLACEMENT, read_bytes(path))
+
     def test_symlinked_backup_restores_correct_target(self):
         path = self.write("agy", make_elf(b"ineligible v1"))
         original = read_bytes(path)
@@ -281,7 +509,7 @@ class TestInstallLateDiscovery(TempDirCase):
         # The candidate root is baked in even though it did not exist yet.
         self.assertIn(os.path.join(home, ".local", "share", "antigravity"), runner_text)
 
-        # Install Antigravity only now, then let the already-installed
+        # Install ag only now, then let the already-installed
         # runner do its normal job.
         late_root = os.path.join(home, ".local", "share", "antigravity")
         os.makedirs(late_root)
@@ -373,12 +601,13 @@ class TestUninstallRestoreExit(TempDirCase):
         os.makedirs(fakebin)
         stub = os.path.join(fakebin, "systemctl")
         with open(stub, "w") as fh:
-            fh.write("#!/bin/sh\nexit 0\n")
+            fh.write('#!/bin/sh\nprintf "%s\\n" "$*" >> "$SYSTEMCTL_LOG"\nexit 0\n')
         os.chmod(stub, 0o755)
 
         env = dict(os.environ)
         env["HOME"] = home
         env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        env["SYSTEMCTL_LOG"] = os.path.join(self.tmp, "systemctl.log")
         return subprocess.run(
             ["bash", os.path.join(repo, "uninstall.sh"), "--restore"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
@@ -393,6 +622,15 @@ class TestUninstallRestoreExit(TempDirCase):
     def test_successful_restore_exits_zero(self):
         result = self._run_uninstall("#!/usr/bin/env bash\nexit 0\n")
         self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
+
+    def test_stops_inflight_service_before_restore(self):
+        result = self._run_uninstall("#!/usr/bin/env bash\nexit 0\n")
+        self.assertEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
+        with open(os.path.join(self.tmp, "systemctl.log")) as fh:
+            calls = fh.read().splitlines()
+        stop = next(i for i, c in enumerate(calls) if "stop ag-patch.service" in c)
+        disable = next(i for i, c in enumerate(calls) if "disable --now ag-patch.path" in c)
+        self.assertLess(disable, stop, calls)
 
 
 class TestDryRun(TempDirCase):
@@ -477,6 +715,33 @@ class TestRestore(TempDirCase):
         self.assertIn("already restored", out)
         self.assertEqual(read_bytes(path), original)
         self.assertFalse(os.path.exists(path + ".ag-patched"))
+
+    def test_restore_recreates_deleted_binary_with_backup_mode(self):
+        path = self.write("agy", make_elf(b"ineligible_tiers"), executable=False)
+        os.chmod(path, 0o750)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        os.remove(path)
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o750)
+
+    def test_restore_deleted_binary_with_legacy_backup_stays_executable(self):
+        path = self.write("agy", make_elf(b"ineligible_tiers"))
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        os.chmod(path + ".ag-original", 0o644)
+        os.remove(path)
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertTrue(stat.S_IMODE(os.stat(path).st_mode) & stat.S_IXUSR)
+
+    def test_restore_temp_symlink_is_replaced_not_followed(self):
+        path = self.write("agy", make_elf(b"ineligible_tiers"))
+        original = read_bytes(path)
+        patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
+        victim = self.write("victim", b"do not touch")
+        os.symlink(victim, path + ".ag-restore.tmp")
+        self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+        self.assertEqual(read_bytes(path), original)
+        self.assertEqual(read_bytes(victim), b"do not touch")
+        self.assertFalse(os.path.islink(path))
 
     def test_recreate_deleted_binary_then_restore_again(self):
         path = self.write("agy", make_elf(b"ineligible"))
@@ -669,6 +934,34 @@ class TestResignSequencing(TempDirCase):
         self.assertEqual(len(codesign_calls), 2)
         self.assertIn("--preserve-metadata=identifier", codesign_calls[0])
         self.assertNotIn("--preserve-metadata=identifier", codesign_calls[1])
+
+    def test_sidecar_hash_is_recorded_after_codesign_rewrites_file(self):
+        path = self.write("Antigravity.app/Contents/Resources/bin/language_server",
+                           make_macho(b"ineligible"))
+        original = read_bytes(path)
+
+        def fake_run(args, **kwargs):
+            result = mock.Mock()
+            result.returncode = 0
+            if args[0] == "/usr/bin/codesign":
+                # Simulate codesign appending/replacing signature bytes.
+                with open(path, "ab") as fh:
+                    fh.write(b"-ad-hoc-signature-")
+            return result
+
+        with mock.patch.object(patch_core.sys, "platform", "darwin"), \
+             mock.patch.object(patch_core.subprocess, "run", side_effect=fake_run):
+            self.assertEqual(
+                patch_core.walk_patch(self.tmp, do_resign=True, dry_run=False), 1)
+            with open(path + ".ag-patched", "r", encoding="ascii") as fh:
+                recorded = fh.read().strip()
+            self.assertEqual(recorded, patch_core._sha256_file(path))
+
+            # The restore guard must not think the signed file is stale.
+            self.assertEqual(patch_core.walk_restore(self.tmp), 1)
+
+        self.assertEqual(len(read_bytes(path)), len(original))
+        self.assertIn(patch_core.NEEDLE, read_bytes(path))
 
 
 class TestColorOutput(unittest.TestCase):
@@ -908,6 +1201,34 @@ class TestInstallHardening(TempDirCase):
         self.assertTrue(os.path.exists(
             os.path.join(home, ".local", "share", "ag_patch", "paused")))
 
+    def test_runner_bakes_absolute_python_path(self):
+        home, env = self._env()
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+        python_bin = shutil.which("python3", path=env.get("PATH"))
+        self.assertTrue(python_bin)
+        with open(os.path.join(home, ".local", "bin", "ag-patch-run.sh")) as fh:
+            runner_text = fh.read()
+        self.assertIn(python_bin, runner_text)
+
+    def test_paused_runner_still_allows_version(self):
+        home, env = self._env()
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+        runner = os.path.join(home, ".local", "bin", "ag-patch-run.sh")
+        pause = subprocess.run(
+            ["bash", runner, "--pause"], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        )
+        self.assertEqual(pause.returncode, 0, pause.stdout.decode("utf-8", "replace"))
+        ver = subprocess.run(
+            ["bash", runner, "--version"], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        )
+        out = ver.stdout.decode("utf-8", "replace")
+        self.assertEqual(ver.returncode, 0, out)
+        self.assertIn("ag_patch", out)
+
     def test_default_path_unit_matches_standalone(self):
         home, env = self._env()
         install = self._install(env)
@@ -942,6 +1263,47 @@ class TestInstallHardening(TempDirCase):
         with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
             text = fh.read()
         self.assertNotIn(install_dir, text)
+
+    def test_symlinked_install_dir_alias_is_not_watched(self):
+        install_dir = os.path.join(self.tmp, "home", ".local", "share", "ag_patch")
+        alias = os.path.join(self.tmp, "install-alias")
+        os.symlink(install_dir, alias)
+        home, env = self._env({"AG_DIRS": alias})
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
+            text = fh.read()
+        self.assertNotIn(alias, text)
+        self.assertNotIn(install_dir, text)
+
+    def test_log_rotation_ignores_fixed_tmp_symlink(self):
+        home, env = self._env()
+        install = self._install(env)
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        log = os.path.join(home, ".local", "share", "ag_patch", "ag-patch.log")
+        victim = os.path.join(self.tmp, "victim")
+        with open(victim, "wb") as fh:
+            fh.write(b"do not touch")
+        fixed_tmp = log + ".tmp"
+        os.symlink(victim, fixed_tmp)
+        with open(log, "wb") as fh:
+            for _ in range(2000):
+                fh.write(b"x" * 1024 + b"\n")
+        original_size = os.path.getsize(log)
+
+        runner = os.path.join(home, ".local", "bin", "ag-patch-run.sh")
+        run = subprocess.run(
+            ["bash", runner, "--version"], env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+        )
+        self.assertEqual(run.returncode, 0, run.stdout.decode("utf-8", "replace"))
+        self.assertEqual(read_bytes(victim), b"do not touch")
+        self.assertTrue(os.path.islink(fixed_tmp))
+        self.assertLess(os.path.getsize(log), original_size)
+        self.assertEqual([n for n in os.listdir(os.path.dirname(log))
+                          if n.startswith("ag-patch.log.tmp.")], [])
 
 
 class TestDarwinLaunchAgent(TempDirCase):
@@ -983,6 +1345,39 @@ class TestDarwinLaunchAgent(TempDirCase):
             text = fh.read()
         escaped = custom.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.assertIn(escaped, text)
+        self.assertNotIn(install_dir, text)
+
+    def test_watch_paths_exclude_symlinked_install_dir_alias(self):
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(home)
+        fakebin = os.path.join(self.tmp, "fakebin")
+        os.makedirs(fakebin)
+        with open(os.path.join(fakebin, "uname"), "w") as fh:
+            fh.write("#!/bin/sh\necho Darwin\n")
+        with open(os.path.join(fakebin, "launchctl"), "w") as fh:
+            fh.write("#!/bin/sh\nexit 0\n")
+        for name in ("uname", "launchctl"):
+            os.chmod(os.path.join(fakebin, name), 0o755)
+
+        install_dir = os.path.join(home, ".local", "share", "ag_patch")
+        alias = os.path.join(self.tmp, "install-alias")
+        os.symlink(install_dir, alias)
+        env = dict(os.environ)
+        env["HOME"] = home
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        env["AG_DIRS"] = alias
+
+        repo = os.path.dirname(os.path.abspath(__file__))
+        install = subprocess.run(
+            ["bash", os.path.join(repo, "install.sh")],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+        )
+        self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
+
+        plist_path = os.path.join(home, "Library", "LaunchAgents", "com.agpatch.patch.plist")
+        with open(plist_path) as fh:
+            text = fh.read()
+        self.assertNotIn(alias, text)
         self.assertNotIn(install_dir, text)
 
 

@@ -33,7 +33,10 @@ if [ "$OS" = "Darwin" ]; then
   echo "Unloaded and removed launchd agent."
 else
   if command -v systemctl >/dev/null 2>&1; then
+    # Stop new triggers first, then any already-running oneshot: disabling
+    # the path/timer units does not interrupt a service that is in flight.
     systemctl --user disable --now ag-patch.path ag-patch.timer >/dev/null 2>&1
+    systemctl --user stop ag-patch.service >/dev/null 2>&1
   fi
   rm -f "$HOME/.config/systemd/user/ag-patch.service"
   rm -f "$HOME/.config/systemd/user/ag-patch.path"

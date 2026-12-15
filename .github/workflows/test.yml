@@ -83,7 +83,7 @@ jobs:
     # Runs the actual installer and uninstaller end-to-end under the
     # real default Windows shell -- this exact combination (install.ps1
     # run directly, not piped through irm | iex, under Windows
-    # PowerShell 5.1, with no Antigravity installed on the runner) is
+    # PowerShell 5.1, with no ag installed on the runner) is
     # what surfaced every bug this tool has had on real Windows so far.
     name: install.ps1 / uninstall.ps1 end-to-end (Windows PowerShell 5.1)
     runs-on: windows-latest

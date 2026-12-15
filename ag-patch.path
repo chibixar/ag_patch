@@ -1,5 +1,5 @@
 [Unit]
-Description=Watch Antigravity's install directory for updates
+Description=Watch ag's install directory for updates
 
 [Path]
 PathChanged=%h/.local/share/antigravity

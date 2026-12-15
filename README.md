@@ -1,11 +1,11 @@
 # ag_patch
 
 Removes the client-side "ineligible" gate from a locally installed
-Antigravity client so it stops refusing to run based on a field it
-reads from Google's server response.
+ag client so it stops refusing to run based on a field it
+reads from the server's response.
 
 This is **one specific, narrow patch**: a single same-length string
-replacement (`ineligible` → `inexigible`) inside Antigravity's own
+replacement (`ineligible` → `inexigible`) inside ag's own
 binaries, re-applied automatically after updates. It does **not**
 include any proxying, DNS redirection, telemetry, or licensing code —
 if you also need to get around an IP-based location check, that's a
@@ -20,12 +20,12 @@ rather than growing in scope.
 
 ## What this does and does not fix
 
-Antigravity can refuse to run for two unrelated reasons:
+ag can refuse to run for two unrelated reasons:
 
 1. **Client-side**: the app itself decides your account/location is
    "ineligible" based on a field in the server's response, and shows
    its own error. **This is what this repo patches.**
-2. **Server-side**: Google's backend rejects the API call directly
+2. **Server-side**: the backend rejects the API call directly
    (`403 UNSUPPORTED_LOCATION`, `400 FAILED_PRECONDITION`), regardless
    of what the client does. **No client patch can fix this** — it
    happens on servers you don't control. If you're still blocked
@@ -93,35 +93,35 @@ do. `--restore` ignores `--dry-run` (it always restores), so pass
 `--restore` alone when you mean to revert files.
 
 `--pause`/`-Pause` stops the background service, timer, or Scheduled
-Task from applying new patches; `--status`, `--restore`, and
-`--dry-run` still work while paused. `--resume`/`-Resume` removes the
-pause marker and immediately runs a normal patch pass. A manual restore
-does not pause automatically, so use `--restore --pause` if you want to
-revert and keep the timer from re-patching.
+Task from applying new patches; `--status`, `--restore`, `--dry-run`,
+`--version`, and `-h`/`--help` still work while paused. `--resume`/`-Resume`
+removes the pause marker and immediately runs a normal patch pass. A manual
+restore does not pause automatically, so use `--restore --pause` if you want
+to revert and keep the timer from re-patching.
 
 ## What each installer does
 
 | Step | Linux | macOS | Windows |
 |---|---|---|---|
-| Finds Antigravity | `~/.local/share/antigravity`, `/opt/antigravity`, CLI at `~/.local/bin/agy` | `/Applications/Antigravity.app`, `~/Applications/Antigravity.app` | Any `*Antigravity*` folder under `%LOCALAPPDATA%\Programs`, Program Files |
-| Patches it now | ✓ | ✓ (then ad-hoc re-signs the app bundle and clears quarantine, or Gatekeeper refuses to launch it) | ✓ (stops any running Antigravity/language_server process first, since Windows locks open executables) |
+| Finds ag | `~/.local/share/antigravity`, `/opt/antigravity`, CLI at `~/.local/bin/agy` | `/Applications/Antigravity.app`, `~/Applications/Antigravity.app` | Any `*Antigravity*` folder under `%LOCALAPPDATA%\Programs`, Program Files |
+| Patches it now | ✓ | ✓ (then ad-hoc re-signs the app bundle and clears quarantine, or Gatekeeper refuses to launch it) | ✓ (stops any running ag/language_server process first, since Windows locks open executables) |
 | Re-patches after updates | systemd user **path** unit (fires on change, generated from the resolved roots including `AG_DIRS`) + **timer** every 30 min as a backup | launchd agent with `WatchPaths` for existing roots/parents + a 30 min interval | Scheduled Task, triggered at logon + every 30 min |
 | Needs admin/sudo? | No, if installed per-user (default). `/opt` installs need one manual elevated step — see below. | No | No, if installed per-user (default, under `%LOCALAPPDATA%`). System-wide Program Files installs need Run-as-Administrator. |
 
 The installers bake in the *candidate* install locations even when
-Antigravity isn't there yet, and re-check the defaults before each
-Windows run, so installing Antigravity after ag_patch still gets picked
+ag isn't there yet, and re-check the defaults before each
+Windows run, so installing ag after ag_patch still gets picked
 up by the next background run without re-running the installer.
 
-If Antigravity isn't in one of the default locations, point at it manually:
+If ag isn't in one of the default locations, point at it manually:
 
 ```bash
 # Linux/macOS
-AG_DIRS="/path/to/antigravity" bash install.sh
+AG_DIRS="/path/to/ag" bash install.sh
 ```
 ```powershell
 # Windows
-$env:AG_DIRS = "C:\path\to\antigravity"; .\install.ps1
+$env:AG_DIRS = "C:\path\to\ag"; .\install.ps1
 ```
 
 A relative `AG_DIRS` entry is resolved against the directory the installer
@@ -145,7 +145,7 @@ to roughly the last 500 lines) so it never grows unbounded:
 A line like `[2026-12-08 10:41:58] [INFO] patched 1 occurrence(s): ...`
 means it worked; `[WARN]` means it found something but couldn't write
 (e.g. the macOS App Management permission, or a file still in use) —
-the message explains why and what to do about it. `[INFO] Antigravity
+the message explains why and what to do about it. `[INFO] ag
 not found under any of the given roots` is a normal, routine state —
 expected every 30 minutes on a machine where it isn't installed yet,
 not a sign anything is broken.
@@ -168,9 +168,12 @@ in that case it logs a `WARN` and restores nothing unless you add
 `--force`/`-Force`. Restore exits nonzero when any file was refused or
 failed, so uninstallers no longer report an incomplete restore as a
 success. A binary that was deleted after patching is recreated from its
-backup, since there is nothing newer to clobber. Restore is idempotent:
-running it twice, or restoring after copying the backup over the binary
-by hand, succeeds with `already restored` instead of refusing. If a
+backup with its recorded permissions, since there is nothing newer to
+clobber. Backups, temp files, and the sidecar are written through freshly
+created sibling temp files and moved into place, so a symlink planted at
+one of those internal paths is replaced rather than followed. Restore is
+idempotent: running it twice, or restoring after copying the backup over
+the binary by hand, succeeds with `already restored` instead of refusing. If a
 binary predates the sidecar (only its `.ag-original` backup exists),
 restore still accepts it when the file is already patched or when its
 backup matches the current bytes; a legacy backup whose current file
@@ -217,7 +220,7 @@ installed scripts. The service/task is disabled *before* any restore,
 so a timer that fires mid-restore cannot re-patch what was just
 reverted. Without `--restore`/`-Restore`, the patch itself is left
 exactly as it was — some people uninstall just the automation while
-keeping Antigravity patched, which is why this isn't automatic. If a
+keeping ag patched, which is why this isn't automatic. If a
 restore is refused or fails because a binary changed after patching,
 uninstall says so instead of claiming success; the `.ag-original`
 backups remain next to the binaries, so you can reinstall and retry with
@@ -239,7 +242,7 @@ backups remain next to the binaries, so you can reinstall and retry with
   `codesign --deep` afterward isn't reliable here — it only walks
   recognized nested-bundle structures (`.framework`, `.xpc`), not a
   loose executable sitting in `Resources/bin/`, which is where
-  Antigravity's `language_server` actually lives.
+  ag's `language_server` actually lives.
 - **Quarantine is stripped from the whole bundle separately**, so
   Gatekeeper doesn't additionally flag it as "damaged" on first launch
   after its outer seal no longer matches.
@@ -278,11 +281,11 @@ backups remain next to the binaries, so you can reinstall and retry with
   back to registering the identical task via `schtasks.exe /Create /XML`
   instead, which uses a different, unrestricted API. `uninstall.ps1`
   mirrors this with a `schtasks /Delete` fallback.
-- **The Antigravity CLI installs separately from the IDE**, at
+- **The ag CLI installs separately from the IDE**, at
   `%LOCALAPPDATA%\agy\bin\agy.exe` rather than anywhere under
   `%LOCALAPPDATA%\Programs` — confirmed on a real install, and searched
   for explicitly alongside the IDE's `*ntigrav*` directory search.
-- If Antigravity is installed system-wide under `Program Files`
+- If ag is installed system-wide under `Program Files`
   instead of per-user, both the initial patch and the Scheduled Task
   need to run elevated (Run as Administrator) to write there.
 - **The four `.ps1` files must stay pure ASCII.** Windows 11's default
@@ -318,7 +321,7 @@ the log file. Plain text beats getting that wrong.
 
 Both core patchers have real, automated test suites — not just manual
 spot-checks — covering fresh patches, idempotency, the backup-freshness
-behavior across a simulated Antigravity update, file-vs-directory
+behavior across a simulated ag update, file-vs-directory
 roots, non-binary safety scoping, dry-run, restore (including recreating
 a deleted binary and refusing a stale backup), pause/resume control of
 the generated runner, status, the macOS App Management/EPERM message,
@@ -341,11 +344,11 @@ stubbed platform commands.
 
 ## Risks, honestly
 
-- **This evades a restriction Google puts in place on purpose.**
+- **This evades a restriction the vendor puts in place on purpose.**
   Patching their client and working around their eligibility check
   almost certainly violates their Terms of Service. Use an account you
   can afford to lose, not your primary one.
-- **This only fixes the client-side signal.** If Google's backend is
+- **This only fixes the client-side signal.** If the backend is
   rejecting the request itself, this patch changes nothing for you —
   see "What this does and does not fix" above.
 - **It writes to another vendor's binaries and re-signs them (macOS)
@@ -360,7 +363,7 @@ stubbed platform commands.
 
 ## How it works, if you're curious
 
-Antigravity's language server reads a field named `ineligible` out of
+ag's language server reads a field named `ineligible` out of
 the server's response to decide whether to show an "ineligible"
 state. `patch_core.py` (Linux/macOS) / `ag-patch-core.ps1` (Windows)
 rewrite every literal occurrence of that ASCII string to `inexigible`

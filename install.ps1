@@ -8,20 +8,24 @@
 #
 # What this does:
 #   1. Installs a small patcher script under %LOCALAPPDATA%\AGPatch.
-#   2. Runs an initial patch pass against Antigravity's usual per-user
+#   2. Runs an initial patch pass against ag's usual per-user
 #      install locations.
 #   3. Registers a Scheduled Task that re-runs the patch at logon and
-#      every 30 minutes, so future Antigravity updates are re-patched
+#      every 30 minutes, so future ag updates are re-patched
 #      automatically.
 #
-# No admin rights are needed as long as Antigravity is installed
+# No admin rights are needed as long as ag is installed
 # per-user (the default, under %LOCALAPPDATA%\Programs). If it's
 # installed system-wide under Program Files instead, see the README.
 
 $ErrorActionPreference = "Stop"
 
+if (-not $env:LOCALAPPDATA) {
+    Write-Host "LOCALAPPDATA is not set; this installer needs a normal per-user Windows profile."
+    exit 1
+}
 $InstallDir = Join-Path $env:LOCALAPPDATA "AGPatch"
-New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+[System.IO.Directory]::CreateDirectory($InstallDir) | Out-Null
 
 Write-Host "== ag_patch installer (Windows) =="
 
@@ -34,7 +38,7 @@ $PatcherPath = Join-Path $InstallDir "ag-patch.ps1"
 $PatcherScript = @'
 # ag_patch core patcher (Windows)
 #
-# Finds Antigravity's client binaries under the given root directories
+# Finds ag's client binaries under the given root directories
 # and rewrites the ASCII field name "ineligible" to "inexigible" (same
 # length, so file size and every other byte offset stay untouched).
 # That field is what the client uses to decide whether to show an
@@ -75,7 +79,7 @@ param(
     [switch]$Version
 )
 
-$AgPatchVersion = "2.2.1"
+$AgPatchVersion = "2.2.3"
 if ($Version) {
     Write-Host "ag_patch $AgPatchVersion"
     exit 0
@@ -96,7 +100,7 @@ function Write-Log {
     Write-Host "[$ts] [$Level] $Message"
 }
 
-function Stop-AntigravityProcesses {
+function Stop-AgProcesses {
     # Windows locks an executable while it's running; patching in place
     # requires it to be closed first. Only processes whose executable lives
     # under one of the roots we are about to patch are touched, and only
@@ -219,6 +223,10 @@ function Move-IntoPlace {
     # Move-Item would give the result the temp file's defaults instead.
     # Some filesystems do not implement Replace, so fall back there.
     param([string]$Source, [string]$Destination)
+    if ([System.IO.Directory]::Exists($Destination)) {
+        # Move-Item would silently move the temp file *into* this directory.
+        throw "destination is a directory"
+    }
     try {
         [System.IO.File]::Replace($Source, $Destination, $null)
     } catch {
@@ -229,18 +237,67 @@ function Move-IntoPlace {
     }
 }
 
+function Get-SiblingTempPath {
+    param([string]$Path, [string]$Suffix)
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    $base = [System.IO.Path]::GetFileName($Path)
+    if ($base.Length -gt 32) { $base = $base.Substring(0, 32) }
+    $name = "." + $base + "." + [System.Guid]::NewGuid().ToString("N") + $Suffix
+    return [System.IO.Path]::Combine($dir, $name)
+}
+
+function Write-NewFileBytes {
+    # CreateNew refuses an existing path, so a planted symlink/reparse point
+    # at the temp name is never followed.
+    param([string]$Path, [byte[]]$Bytes)
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $stream.Write($Bytes, 0, $Bytes.Length)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Write-AtomicBytes {
+    param([string]$Path, [byte[]]$Bytes)
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
+    try {
+        Write-NewFileBytes -Path $tmp -Bytes $Bytes
+        Move-IntoPlace -Source $tmp -Destination $Path
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function Write-AtomicText {
+    param([string]$Path, [string]$Text)
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
+    try {
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        Write-NewFileBytes -Path $tmp -Bytes $encoding.GetBytes($Text)
+        Move-IntoPlace -Source $tmp -Destination $Path
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 function Get-FileSha256 {
     # Used for the .ag-patched sidecar. Hashing the written file (rather
     # than trusting mtimes) is what lets restore tell a normal patched
     # binary apart from one the vendor replaced after patching.
     param([string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $stream = [System.IO.File]::OpenRead($Path)
     try {
-        $hash = $sha.ComputeHash($stream)
-        return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hash = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
     } finally {
-        $stream.Dispose()
         $sha.Dispose()
     }
 }
@@ -281,7 +338,10 @@ function Get-FilesUnder {
                 if (-not ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
                     $stack.Push($entry)
                 }
-            } else {
+            } elseif (-not ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
+                # Skip file links too: a harmless-looking name pointing at a
+                # .ag-original/.ag-patched sidecar would otherwise bypass the
+                # suffix checks below and patch our own backup.
                 $entry
             }
         }
@@ -320,6 +380,11 @@ function Get-CandidateFiles {
             # An explicit backup/temp/sidecar root is not a patch target.
             return @()
         }
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            # A harmless-looking file symlink must not smuggle one of our
+            # internal files in as a patch target.
+            return @()
+        }
         return @($item.FullName)
     }
 }
@@ -356,7 +421,7 @@ function Invoke-PatchFile {
 
     $backup = "$Path.ag-original"
     try {
-        [System.IO.File]::WriteAllBytes($backup, $bytes)
+        Write-AtomicBytes -Path $backup -Bytes $bytes
     } catch {
         Write-Log "WARN" "skip: $Path`: cannot write backup: $($_.Exception.Message)"
         return $false
@@ -370,9 +435,9 @@ function Invoke-PatchFile {
         [Array]::Copy($ReplacementBytes, 0, $bytes, $idx, $ReplacementBytes.Length)
     }
 
-    $tmp = "$Path.ag-patch.tmp"
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
     try {
-        [System.IO.File]::WriteAllBytes($tmp, $bytes)
+        Write-NewFileBytes -Path $tmp -Bytes $bytes
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip: $Path`: write failed, file may still be running: $($_.Exception.Message)"
@@ -381,9 +446,14 @@ function Invoke-PatchFile {
     }
 
     Write-Log "INFO" "patched $count occurrence(s): $Path"
+    $marker = "$Path.ag-patched"
     try {
-        [System.IO.File]::WriteAllText("$Path.ag-patched", (Get-FileSha256 $Path))
-    } catch {}
+        Write-AtomicText -Path $marker -Text (Get-FileSha256 $Path)
+    } catch {
+        # Never leave an older sidecar behind to poison restore; without one
+        # restore falls back to the legacy content check.
+        Remove-Item -Force -LiteralPath $marker -ErrorAction SilentlyContinue
+    }
     return $true
 }
 
@@ -394,6 +464,20 @@ function Invoke-RestoreFile {
     if (-not (Test-Path -LiteralPath $backup)) {
         return "none"
     }
+    $backupItem = $null
+    try { $backupItem = Get-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
+    if ($null -eq $backupItem -or $backupItem.PSIsContainer) {
+        return "none"
+    }
+
+    # A directory/junction at the target path must never be replaced by a
+    # file copy; -Force is about stale backups, not about file types.
+    $targetItem = $null
+    try { $targetItem = Get-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
+    if ($null -ne $targetItem -and $targetItem.PSIsContainer) {
+        Write-Log "WARN" "refusing to restore: $Path`: target is not a regular file"
+        return "refused"
+    }
 
     # Never silently overwrite a binary that changed after patching: that
     # is usually a vendor update, and the sibling backup is then stale.
@@ -401,7 +485,7 @@ function Invoke-RestoreFile {
     # recreating it from the backup is exactly what the user asked for.
     $marker = "$Path.ag-patched"
     if (-not $Force -and (Test-Path -LiteralPath $Path)) {
-        if (Test-Path -LiteralPath $marker) {
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
             $expected = ""
             try { $expected = [System.IO.File]::ReadAllText($marker).Trim() } catch {}
             $actual = ""
@@ -429,25 +513,34 @@ function Invoke-RestoreFile {
                 Write-Log "INFO" "already restored: $Path"
                 return "restored"
             }
-            try { $bytes = [System.IO.File]::ReadAllBytes($Path) } catch { $bytes = $null }
-            if ($null -ne $bytes) {
-                if (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes) {
-                    Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
-                    return "refused"
-                }
-                if (-not (Test-ContainsBytes -Bytes $bytes -Needle $ReplacementBytes)) {
-                    Write-Log "WARN" "refusing to restore: $Path`: current file does not look patched (use -Force to override)"
-                    return "refused"
-                }
+            if (-not (Test-FileLooksLikePE $Path)) {
+                Write-Log "WARN" "refusing to restore: $Path`: current file is not a recognized binary (use -Force to override)"
+                return "refused"
+            }
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($Path)
+            } catch {
+                # Previously this fell through with a null array and then
+                # replaced the unreadable/unsuitable target anyway.
+                Write-Log "WARN" "refusing to restore: $Path`: cannot read current file (use -Force to override)"
+                return "refused"
+            }
+            if (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes) {
+                Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
+                return "refused"
+            }
+            if (-not (Test-ContainsBytes -Bytes $bytes -Needle $ReplacementBytes)) {
+                Write-Log "WARN" "refusing to restore: $Path`: current file does not look patched (use -Force to override)"
+                return "refused"
             }
         }
     }
 
-    $tmp = "$Path.ag-restore.tmp"
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-restore.tmp"
     try {
         # Stream the copy instead of ReadAllBytes + WriteAllBytes: backups are
         # full binaries and loading one whole into memory is avoidable.
-        [System.IO.File]::Copy($backup, $tmp, $true)
+        [System.IO.File]::Copy($backup, $tmp, $false)
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip restore: $Path`: $($_.Exception.Message)"
@@ -493,9 +586,9 @@ if ($null -eq $Roots) {
 if ($Roots.Count -eq 0) {
     # -Roots was explicitly an empty array: a legitimate "nothing found
     # yet" state (e.g. the generated runner calls this routinely, every
-    # 30 minutes via the Scheduled Task, before Antigravity is
+    # 30 minutes via the Scheduled Task, before ag is
     # installed) -- not an error, so it's logged at INFO, not ERROR.
-    Write-Log "INFO" "Antigravity not found under any of the given roots"
+    Write-Log "INFO" "ag not found under any of the given roots"
     exit 0
 }
 
@@ -536,13 +629,13 @@ if ($Restore) {
         }
     }
     # Only stop running processes when there is actually something to revert.
-    # A no-op restore must not kill the user's running Antigravity.
+    # A no-op restore must not kill the user's running ag.
     $anyBackup = $false
     foreach ($f in $restoreTargets) {
         if (Test-Path -LiteralPath "$f.ag-original") { $anyBackup = $true; break }
     }
     if ($anyBackup) {
-        Stop-AntigravityProcesses -Roots $Roots -NoKill:$NoKill
+        Stop-AgProcesses -Roots $Roots -NoKill:$NoKill
         Start-Sleep -Milliseconds 500
     }
     $restoredCount = 0
@@ -589,7 +682,7 @@ foreach ($root in $Roots) {
 
 if (-not $DryRun -and $filesToPatch.Count -gt 0) {
     if (-not $NoKill) {
-        Stop-AntigravityProcesses -Roots $Roots
+        Stop-AgProcesses -Roots $Roots
         Start-Sleep -Milliseconds 500  # give the OS a moment to release file handles
     }
     foreach ($f in $filesToPatch) {
@@ -600,17 +693,19 @@ $elapsedSec = [math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
 $verb = if ($DryRun) { "would patch" } else { "patched" }
 
 if (-not $foundAnyPath) {
-    Write-Log "INFO" "Antigravity not found under any of the given roots"
+    Write-Log "INFO" "ag not found under any of the given roots"
 } elseif ($patchedCount -eq 0) {
     Write-Log "INFO" "nothing to patch (already patched, or no matching binaries found) [${elapsedSec}s]"
 } else {
     Write-Log "INFO" "done: $verb $patchedCount file(s) in ${elapsedSec}s"
 }
+
+exit 0
 '@
 
 Set-Content -LiteralPath $PatcherPath -Value $PatcherScript -Encoding UTF8
 
-# --- Where Antigravity normally lives on Windows ----------------------------
+# --- Where ag normally lives on Windows -------------------------------------
 
 $DefaultRoots = @()
 $progDirs = @(
@@ -626,7 +721,7 @@ foreach ($base in $progDirs) {
     }
 }
 
-# The Antigravity CLI installs its own binary separately from the IDE,
+# The ag CLI installs its own binary separately from the IDE,
 # under a directory named "agy" rather than anything matching
 # "*ntigrav*" (confirmed on a real install: %LOCALAPPDATA%\agy\bin\agy.exe),
 # so the wildcard search above never finds it on its own.
@@ -655,9 +750,9 @@ if ($env:AG_DIRS) {
 $DefaultRoots = @($DefaultRoots | Where-Object { $_ -and $_.Trim() -ne "" } | Select-Object -Unique)
 
 if ($DefaultRoots.Count -eq 0) {
-    Write-Host "Antigravity wasn't found in the usual per-user or system locations."
+    Write-Host "ag wasn't found in the usual per-user or system locations."
     Write-Host 'If it is installed somewhere else, re-run with e.g.:'
-    Write-Host '  $env:AG_DIRS = "C:\path\to\antigravity"; .\install.ps1'
+    Write-Host '  $env:AG_DIRS = "C:\path\to\ag"; .\install.ps1'
     Write-Host "Continuing to set up the Scheduled Task anyway - it will pick"
     Write-Host "it up automatically later if the path is added to AG_DIRS."
 }
@@ -697,11 +792,15 @@ param(
 
 $LogPath = '__LOG_PATH__'
 $PausePath = '__PAUSE_PATH__'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
 function Write-RunnerLog {
     param([string]$Message)
     $line = "[{0}] [INFO] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
-    $line | Tee-Object -FilePath $LogPath -Append
+    # .NET API instead of Tee-Object: Tee-Object has no -LiteralPath, so a
+    # username containing '[' or ']' would be treated as a wildcard.
+    try { [System.IO.File]::AppendAllText($LogPath, $line + [Environment]::NewLine, $Utf8NoBom) } catch {}
+    Write-Host $line
 }
 
 if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt __MAX_LOG_BYTES__) {
@@ -733,7 +832,7 @@ if (Test-Path -LiteralPath '__ROOTS_FILE__') {
 }
 
 # Re-discover the default install locations on every run. Roots baked into
-# roots.json at install time cannot include Antigravity if it was installed
+# roots.json at install time cannot include ag if it was installed
 # afterwards; a few directory listings per run is cheap, and the core
 # patcher already treats a nonexistent root as empty.
 $discovered = @()
@@ -761,15 +860,24 @@ if ($NoKill)  { $coreParams["NoKill"]  = $true }
 if ($Status)  { $coreParams["Status"]  = $true }
 
 # *>&1 merges ALL streams (Write-Host/Write-Warning included - these are
-# NOT the success stream in modern PowerShell) into the one stream
-# Tee-Object actually captures. Without it, the log file stays empty
-# while output still appears to work fine on screen. Capture the exit
-# code before the cmdlet pipeline so restore refusals reach uninstall.ps1.
-$global:LASTEXITCODE = 0
-$coreOutput = & '__PATCHER_PATH__' @coreParams *>&1
-$coreExitCode = $LASTEXITCODE
-if ($null -eq $coreExitCode) { $coreExitCode = 0 }
-$coreOutput | Tee-Object -FilePath $LogPath -Append
+# NOT the success stream in modern PowerShell) into the one stream we log.
+# Capture the exit code before the cmdlet pipeline so restore refusals reach
+# uninstall.ps1. A parse failure leaves LASTEXITCODE null; treat that as a
+# failure rather than a successful no-op.
+$global:LASTEXITCODE = $null
+try {
+    $coreOutput = & '__PATCHER_PATH__' @coreParams *>&1
+    $coreExitCode = $LASTEXITCODE
+} catch {
+    $coreOutput = @("[ERROR] core patcher failed to start: $($_.Exception.Message)")
+    $coreExitCode = 1
+}
+if ($null -eq $coreExitCode) { $coreExitCode = 1 }
+$coreText = ($coreOutput | Out-String).TrimEnd()
+if ($coreText) {
+    try { [System.IO.File]::AppendAllText($LogPath, $coreText + [Environment]::NewLine, $Utf8NoBom) } catch {}
+    Write-Host $coreText
+}
 exit $coreExitCode
 '@
 # Paths are substituted into single-quoted literals in the generated runner
@@ -784,7 +892,14 @@ Set-Content -LiteralPath $RunnerPath -Value $RunnerTemplate -Encoding UTF8
 
 Write-Host ""
 Write-Host "Running initial patch pass..."
+$global:LASTEXITCODE = $null
 & $RunnerPath
+$InitialExit = $LASTEXITCODE
+if ($null -eq $InitialExit) {
+    Write-Host "Warning: the initial patch pass did not report an exit code (it may have failed to load)."
+} elseif ($InitialExit -ne 0) {
+    Write-Host "Warning: the initial patch pass returned $InitialExit (see the log above)."
+}
 Write-Host ""
 Write-Host "Log file: $LogPath"
 
@@ -800,7 +915,7 @@ function ConvertTo-XmlEscaped {
 }
 
 $TaskName = "AGPatch"
-$TaskDescription = "Re-applies the Antigravity ineligible-field patch"
+$TaskDescription = "Re-applies the ag ineligible-field patch"
 # Built once and used identically by both the cmdlet path and the XML
 # fallback, so the two can never drift into running different commands.
 $ArgsString = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RunnerPath`""
@@ -894,7 +1009,7 @@ if (-not $Registered) {
         Write-Host ""
         Write-Host "schtasks.exe also failed to register the task (exit code $SchtasksExitCode)."
         Write-Host "The one-time patch above still applied. Run it again by hand"
-        Write-Host "after each Antigravity update with:"
+        Write-Host "after each ag update with:"
         Write-Host "  & `"$RunnerPath`""
         exit 1
     }

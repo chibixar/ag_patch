@@ -1,6 +1,6 @@
 # ag_patch core patcher (Windows)
 #
-# Finds Antigravity's client binaries under the given root directories
+# Finds ag's client binaries under the given root directories
 # and rewrites the ASCII field name "ineligible" to "inexigible" (same
 # length, so file size and every other byte offset stay untouched).
 # That field is what the client uses to decide whether to show an
@@ -41,7 +41,7 @@ param(
     [switch]$Version
 )
 
-$AgPatchVersion = "2.2.1"
+$AgPatchVersion = "2.2.3"
 if ($Version) {
     Write-Host "ag_patch $AgPatchVersion"
     exit 0
@@ -62,7 +62,7 @@ function Write-Log {
     Write-Host "[$ts] [$Level] $Message"
 }
 
-function Stop-AntigravityProcesses {
+function Stop-AgProcesses {
     # Windows locks an executable while it's running; patching in place
     # requires it to be closed first. Only processes whose executable lives
     # under one of the roots we are about to patch are touched, and only
@@ -185,6 +185,10 @@ function Move-IntoPlace {
     # Move-Item would give the result the temp file's defaults instead.
     # Some filesystems do not implement Replace, so fall back there.
     param([string]$Source, [string]$Destination)
+    if ([System.IO.Directory]::Exists($Destination)) {
+        # Move-Item would silently move the temp file *into* this directory.
+        throw "destination is a directory"
+    }
     try {
         [System.IO.File]::Replace($Source, $Destination, $null)
     } catch {
@@ -195,18 +199,67 @@ function Move-IntoPlace {
     }
 }
 
+function Get-SiblingTempPath {
+    param([string]$Path, [string]$Suffix)
+    $dir = [System.IO.Path]::GetDirectoryName($Path)
+    $base = [System.IO.Path]::GetFileName($Path)
+    if ($base.Length -gt 32) { $base = $base.Substring(0, 32) }
+    $name = "." + $base + "." + [System.Guid]::NewGuid().ToString("N") + $Suffix
+    return [System.IO.Path]::Combine($dir, $name)
+}
+
+function Write-NewFileBytes {
+    # CreateNew refuses an existing path, so a planted symlink/reparse point
+    # at the temp name is never followed.
+    param([string]$Path, [byte[]]$Bytes)
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $stream.Write($Bytes, 0, $Bytes.Length)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Write-AtomicBytes {
+    param([string]$Path, [byte[]]$Bytes)
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
+    try {
+        Write-NewFileBytes -Path $tmp -Bytes $Bytes
+        Move-IntoPlace -Source $tmp -Destination $Path
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function Write-AtomicText {
+    param([string]$Path, [string]$Text)
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
+    try {
+        $encoding = New-Object System.Text.UTF8Encoding($false)
+        Write-NewFileBytes -Path $tmp -Bytes $encoding.GetBytes($Text)
+        Move-IntoPlace -Source $tmp -Destination $Path
+    } catch {
+        Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
 function Get-FileSha256 {
     # Used for the .ag-patched sidecar. Hashing the written file (rather
     # than trusting mtimes) is what lets restore tell a normal patched
     # binary apart from one the vendor replaced after patching.
     param([string]$Path)
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    $stream = [System.IO.File]::OpenRead($Path)
     try {
-        $hash = $sha.ComputeHash($stream)
-        return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hash = $sha.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
     } finally {
-        $stream.Dispose()
         $sha.Dispose()
     }
 }
@@ -247,7 +300,10 @@ function Get-FilesUnder {
                 if (-not ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
                     $stack.Push($entry)
                 }
-            } else {
+            } elseif (-not ($attr -band [System.IO.FileAttributes]::ReparsePoint)) {
+                # Skip file links too: a harmless-looking name pointing at a
+                # .ag-original/.ag-patched sidecar would otherwise bypass the
+                # suffix checks below and patch our own backup.
                 $entry
             }
         }
@@ -286,6 +342,11 @@ function Get-CandidateFiles {
             # An explicit backup/temp/sidecar root is not a patch target.
             return @()
         }
+        if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            # A harmless-looking file symlink must not smuggle one of our
+            # internal files in as a patch target.
+            return @()
+        }
         return @($item.FullName)
     }
 }
@@ -322,7 +383,7 @@ function Invoke-PatchFile {
 
     $backup = "$Path.ag-original"
     try {
-        [System.IO.File]::WriteAllBytes($backup, $bytes)
+        Write-AtomicBytes -Path $backup -Bytes $bytes
     } catch {
         Write-Log "WARN" "skip: $Path`: cannot write backup: $($_.Exception.Message)"
         return $false
@@ -336,9 +397,9 @@ function Invoke-PatchFile {
         [Array]::Copy($ReplacementBytes, 0, $bytes, $idx, $ReplacementBytes.Length)
     }
 
-    $tmp = "$Path.ag-patch.tmp"
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-patch.tmp"
     try {
-        [System.IO.File]::WriteAllBytes($tmp, $bytes)
+        Write-NewFileBytes -Path $tmp -Bytes $bytes
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip: $Path`: write failed, file may still be running: $($_.Exception.Message)"
@@ -347,9 +408,14 @@ function Invoke-PatchFile {
     }
 
     Write-Log "INFO" "patched $count occurrence(s): $Path"
+    $marker = "$Path.ag-patched"
     try {
-        [System.IO.File]::WriteAllText("$Path.ag-patched", (Get-FileSha256 $Path))
-    } catch {}
+        Write-AtomicText -Path $marker -Text (Get-FileSha256 $Path)
+    } catch {
+        # Never leave an older sidecar behind to poison restore; without one
+        # restore falls back to the legacy content check.
+        Remove-Item -Force -LiteralPath $marker -ErrorAction SilentlyContinue
+    }
     return $true
 }
 
@@ -360,6 +426,20 @@ function Invoke-RestoreFile {
     if (-not (Test-Path -LiteralPath $backup)) {
         return "none"
     }
+    $backupItem = $null
+    try { $backupItem = Get-Item -LiteralPath $backup -Force -ErrorAction Stop } catch {}
+    if ($null -eq $backupItem -or $backupItem.PSIsContainer) {
+        return "none"
+    }
+
+    # A directory/junction at the target path must never be replaced by a
+    # file copy; -Force is about stale backups, not about file types.
+    $targetItem = $null
+    try { $targetItem = Get-Item -LiteralPath $Path -Force -ErrorAction Stop } catch {}
+    if ($null -ne $targetItem -and $targetItem.PSIsContainer) {
+        Write-Log "WARN" "refusing to restore: $Path`: target is not a regular file"
+        return "refused"
+    }
 
     # Never silently overwrite a binary that changed after patching: that
     # is usually a vendor update, and the sibling backup is then stale.
@@ -367,7 +447,7 @@ function Invoke-RestoreFile {
     # recreating it from the backup is exactly what the user asked for.
     $marker = "$Path.ag-patched"
     if (-not $Force -and (Test-Path -LiteralPath $Path)) {
-        if (Test-Path -LiteralPath $marker) {
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
             $expected = ""
             try { $expected = [System.IO.File]::ReadAllText($marker).Trim() } catch {}
             $actual = ""
@@ -395,25 +475,34 @@ function Invoke-RestoreFile {
                 Write-Log "INFO" "already restored: $Path"
                 return "restored"
             }
-            try { $bytes = [System.IO.File]::ReadAllBytes($Path) } catch { $bytes = $null }
-            if ($null -ne $bytes) {
-                if (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes) {
-                    Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
-                    return "refused"
-                }
-                if (-not (Test-ContainsBytes -Bytes $bytes -Needle $ReplacementBytes)) {
-                    Write-Log "WARN" "refusing to restore: $Path`: current file does not look patched (use -Force to override)"
-                    return "refused"
-                }
+            if (-not (Test-FileLooksLikePE $Path)) {
+                Write-Log "WARN" "refusing to restore: $Path`: current file is not a recognized binary (use -Force to override)"
+                return "refused"
+            }
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($Path)
+            } catch {
+                # Previously this fell through with a null array and then
+                # replaced the unreadable/unsuitable target anyway.
+                Write-Log "WARN" "refusing to restore: $Path`: cannot read current file (use -Force to override)"
+                return "refused"
+            }
+            if (Test-ContainsBytes -Bytes $bytes -Needle $NeedleBytes) {
+                Write-Log "WARN" "refusing to restore: $Path`: backup looks stale (current file is unpatched; use -Force to override)"
+                return "refused"
+            }
+            if (-not (Test-ContainsBytes -Bytes $bytes -Needle $ReplacementBytes)) {
+                Write-Log "WARN" "refusing to restore: $Path`: current file does not look patched (use -Force to override)"
+                return "refused"
             }
         }
     }
 
-    $tmp = "$Path.ag-restore.tmp"
+    $tmp = Get-SiblingTempPath -Path $Path -Suffix ".ag-restore.tmp"
     try {
         # Stream the copy instead of ReadAllBytes + WriteAllBytes: backups are
         # full binaries and loading one whole into memory is avoidable.
-        [System.IO.File]::Copy($backup, $tmp, $true)
+        [System.IO.File]::Copy($backup, $tmp, $false)
         Move-IntoPlace -Source $tmp -Destination $Path
     } catch {
         Write-Log "WARN" "skip restore: $Path`: $($_.Exception.Message)"
@@ -459,9 +548,9 @@ if ($null -eq $Roots) {
 if ($Roots.Count -eq 0) {
     # -Roots was explicitly an empty array: a legitimate "nothing found
     # yet" state (e.g. the generated runner calls this routinely, every
-    # 30 minutes via the Scheduled Task, before Antigravity is
+    # 30 minutes via the Scheduled Task, before ag is
     # installed) -- not an error, so it's logged at INFO, not ERROR.
-    Write-Log "INFO" "Antigravity not found under any of the given roots"
+    Write-Log "INFO" "ag not found under any of the given roots"
     exit 0
 }
 
@@ -502,13 +591,13 @@ if ($Restore) {
         }
     }
     # Only stop running processes when there is actually something to revert.
-    # A no-op restore must not kill the user's running Antigravity.
+    # A no-op restore must not kill the user's running ag.
     $anyBackup = $false
     foreach ($f in $restoreTargets) {
         if (Test-Path -LiteralPath "$f.ag-original") { $anyBackup = $true; break }
     }
     if ($anyBackup) {
-        Stop-AntigravityProcesses -Roots $Roots -NoKill:$NoKill
+        Stop-AgProcesses -Roots $Roots -NoKill:$NoKill
         Start-Sleep -Milliseconds 500
     }
     $restoredCount = 0
@@ -555,7 +644,7 @@ foreach ($root in $Roots) {
 
 if (-not $DryRun -and $filesToPatch.Count -gt 0) {
     if (-not $NoKill) {
-        Stop-AntigravityProcesses -Roots $Roots
+        Stop-AgProcesses -Roots $Roots
         Start-Sleep -Milliseconds 500  # give the OS a moment to release file handles
     }
     foreach ($f in $filesToPatch) {
@@ -566,9 +655,11 @@ $elapsedSec = [math]::Round($stopwatch.Elapsed.TotalSeconds, 2)
 $verb = if ($DryRun) { "would patch" } else { "patched" }
 
 if (-not $foundAnyPath) {
-    Write-Log "INFO" "Antigravity not found under any of the given roots"
+    Write-Log "INFO" "ag not found under any of the given roots"
 } elseif ($patchedCount -eq 0) {
     Write-Log "INFO" "nothing to patch (already patched, or no matching binaries found) [${elapsedSec}s]"
 } else {
     Write-Log "INFO" "done: $verb $patchedCount file(s) in ${elapsedSec}s"
 }
+
+exit 0

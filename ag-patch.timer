@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic fallback re-patch for Antigravity
+Description=Periodic fallback re-patch for ag
 
 [Timer]
 OnBootSec=2min
