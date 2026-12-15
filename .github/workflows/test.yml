@@ -30,6 +30,9 @@ jobs:
           import re
 
           text = pathlib.Path("test-output.log").read_text(errors="replace")
+          headers = re.findall(r"^(?:FAIL|ERROR): .*$", text, re.M)
+          for header in headers[:10]:
+              print("::error::" + header.replace("%", "%25"))
           match = re.search(r"^(FAIL|ERROR): .*?(?=^={5,}|\Z)", text, re.M | re.S)
           if match:
               message = match.group(0).strip()
@@ -205,7 +208,22 @@ jobs:
         run: |
           schtasks /Query /TN AGPatch 2>$null
           if ($LASTEXITCODE -eq 0) {
-            Write-Host "::error::AGPatch task still exists after uninstall"
+            $query = (schtasks /Query /TN AGPatch /FO LIST 2>&1 | Out-String)
+            $state = "unknown"
+            $task = Get-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue
+            if ($task) { $state = $task.State }
+            $unregError = ""
+            try {
+              Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false -ErrorAction Stop
+            } catch {
+              $unregError = $_.Exception.Message
+            }
+            $delete = (schtasks /Delete /TN AGPatch /F 2>&1 | Out-String)
+            $deleteCode = $LASTEXITCODE
+            $msg = "task still exists (state=$state); unregister=$unregError; delete=[$deleteCode]$delete; query=$query"
+            $msg = $msg -replace '%', '%25' -replace "`r", ''
+            $msg = $msg -replace "`n", ' | '
+            Write-Host ("::error::" + $msg.Substring(0, [Math]::Min(3500, $msg.Length)))
             throw "AGPatch task still exists after uninstall"
           }
           # schtasks is expected to fail here (task gone); do not fail

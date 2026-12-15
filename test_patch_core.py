@@ -785,7 +785,8 @@ class TestStaleBackupRestore(TempDirCase):
         patch_core.walk_patch(self.tmp, do_resign=False, dry_run=False)
         out = []
         patch_core.walk_status(self.tmp, out)
-        self.assertEqual([s["path"] for s in out], [os.path.join(self.tmp, "agy")])
+        self.assertEqual([s["path"] for s in out],
+                         [os.path.realpath(os.path.join(self.tmp, "agy"))])
 
     def test_report_distinguishes_refused_from_none(self):
         path = self.write("agy", make_elf(b"ineligible v1"))
@@ -909,7 +910,9 @@ class TestResignSequencing(TempDirCase):
 
         self.assertEqual(len(codesign_calls), 1)
         self.assertIn("--preserve-metadata=identifier", codesign_calls[0])
-        self.assertEqual(codesign_calls[0][-1], path)  # targets the FILE, not the bundle
+        # macOS temp dirs live under /var, a symlink to /private/var; the
+        # patch walks resolved paths, so compare resolved paths too.
+        self.assertEqual(codesign_calls[0][-1], os.path.realpath(path))  # FILE, not bundle
 
         self.assertEqual(len(xattr_calls), 1)
         self.assertTrue(xattr_calls[0][-1].endswith("Antigravity.app"))  # quarantine strip targets the BUNDLE
@@ -1057,7 +1060,7 @@ class TestOverlappingRoots(TempDirCase):
         path = self.write("sub/agy", make_elf(b"ineligible"))
         code, out, err = run_main(["--status", self.tmp, path])
         self.assertEqual(code, 0, err)
-        self.assertEqual(out.count(path), 1)
+        self.assertEqual(out.count(os.path.realpath(path)), 1)
         self.assertIn("(1 binaries checked)", out)
 
 
