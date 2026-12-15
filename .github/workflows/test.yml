@@ -179,15 +179,12 @@ jobs:
           $backup = "$fake.ag-original"
           if (-not (Test-Path $backup)) { throw "setup: backup missing before uninstall" }
 
-          $uninstallOutput = (& .\uninstall.ps1 -Restore *>&1 | Out-String)
+          # Let uninstall surface normal errors as output; an expected
+          # nonzero exit is checked explicitly below.
+          $ErrorActionPreference = "Continue"
+          .\uninstall.ps1 -Restore
           $code = $LASTEXITCODE
-          $taskLine = (($uninstallOutput -split "\r?\n") |
-            Where-Object { $_ -match "Scheduled Task" }) -join " | "
-          $taskLine = $taskLine -replace '%', '%25'
-          Write-Host "::warning::uninstall task line: $taskLine"
-          schtasks /Query /TN AGPatch /FO LIST 2>$null | Out-Null
-          $postQueryCode = $LASTEXITCODE
-          Write-Host "::warning::post-uninstall task query exit code: $postQueryCode"
+          $ErrorActionPreference = "Stop"
           if ($code -ne 3) {
             Write-Host "::error::uninstall.ps1 -Restore exited $code, expected 3"
             throw "uninstall.ps1 -Restore exited $code, expected 3 for a refused restore"
@@ -213,9 +210,11 @@ jobs:
       - name: Scheduled Task is gone after uninstall
         shell: powershell
         run: |
-          schtasks /Query /TN AGPatch 2>$null
+          # Run schtasks through cmd: Windows PowerShell 5.1 turns native
+          # stderr into an error, and this query is expected to fail when
+          # the task is gone.
+          cmd /c 'schtasks /Query /TN AGPatch >nul 2>&1'
           if ($LASTEXITCODE -eq 0) {
-            $ErrorActionPreference = "Continue"
             $query = (cmd /c 'schtasks /Query /TN AGPatch /FO LIST 2>&1' | Out-String)
             $delete1 = (cmd /c 'schtasks /Delete /TN AGPatch /F 2>&1' | Out-String)
             $delete1Code = $LASTEXITCODE
@@ -227,8 +226,8 @@ jobs:
             Write-Host ("::error::" + $msg.Substring(0, [Math]::Min(3500, $msg.Length)))
             throw "AGPatch task still exists after uninstall"
           }
-          # schtasks is expected to fail here (task gone); do not fail
-          # the step by letting the shell propagate its exit code.
+          # cmd is expected to exit nonzero here (task gone); clear it so
+          # the shell wrapper does not turn a pass into a failed step.
           $global:LASTEXITCODE = 0
       - name: AGPatch install dir is gone after uninstall
         shell: powershell
