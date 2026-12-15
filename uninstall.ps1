@@ -14,15 +14,25 @@ $RunnerPath = Join-Path $InstallDir "ag-patch-run.ps1"
 
 # Disable the Scheduled Task FIRST: a run that fires during the restore
 # below would otherwise re-patch the files we just reverted. Stop a running
-# instance too; Unregister-ScheduledTask does not terminate one.
-Stop-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false
-# Always try the schtasks fallback too. Get-ScheduledTask can return
-# nothing on the same accounts where Unregister-ScheduledTask is denied,
-# so using it as the gate left the task behind; /Delete is idempotent.
-schtasks.exe /Delete /TN "AGPatch" /F 2>$null | Out-Null
-Start-Sleep -Milliseconds 500
-Write-Host "Removed Scheduled Task: AGPatch"
+# instance too; Unregister-ScheduledTask does not terminate one. A run that
+# is still exiting can make the first delete fail, so /End it and retry.
+$taskRemoved = $false
+for ($i = 0; $i -lt 5; $i++) {
+    Stop-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue | Out-Null
+    schtasks.exe /End /TN "AGPatch" 2>$null | Out-Null
+    Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false -ErrorAction SilentlyContinue
+    # Always try schtasks too: Get-ScheduledTask can return nothing on the
+    # same accounts where the cmdlet is denied. /Delete is idempotent.
+    schtasks.exe /Delete /TN "AGPatch" /F 2>$null | Out-Null
+    Start-Sleep -Milliseconds 500
+    schtasks.exe /Query /TN "AGPatch" /FO LIST 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { $taskRemoved = $true; break }
+}
+if ($taskRemoved) {
+    Write-Host "Removed Scheduled Task: AGPatch"
+} else {
+    Write-Host "Warning: could not remove Scheduled Task AGPatch."
+}
 
 $RestoreExit = 0
 if ($Restore) {

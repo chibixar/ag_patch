@@ -608,9 +608,11 @@ if ($Status) {
         $backupNote = if ($s.Backup) { "(backup present)" } else { "(no backup)" }
         Write-Log "INFO" ("{0,-9} {1,-17} {2}" -f $s.State, $backupNote, $s.Path)
     }
-    $patchedN = ($results | Where-Object { $_.State -eq "PATCHED" }).Count
-    $unpatchedN = ($results | Where-Object { $_.State -eq "UNPATCHED" }).Count
-    $unknownN = ($results | Where-Object { $_.State -eq "UNKNOWN" }).Count
+    # Windows PowerShell 5.1 has no .Count on a single pipeline object;
+    # @() keeps the count correct when exactly one result comes back.
+    $patchedN = @($results | Where-Object { $_.State -eq "PATCHED" }).Count
+    $unpatchedN = @($results | Where-Object { $_.State -eq "UNPATCHED" }).Count
+    $unknownN = @($results | Where-Object { $_.State -eq "UNKNOWN" }).Count
     if ($unknownN -gt 0) {
         Write-Log "WARN" "$unknownN recognized binary/binaries had neither marker; the vendor may have renamed the field"
     }
