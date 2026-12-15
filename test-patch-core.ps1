@@ -19,6 +19,7 @@ function Assert-True {
     if (-not $Condition) {
         $script:TestsFailed++
         Write-Host "FAIL: $Message" -ForegroundColor Red
+        Write-Host "::error::FAIL: $Message"
     } else {
         Write-Host "ok:   $Message" -ForegroundColor Green
     }

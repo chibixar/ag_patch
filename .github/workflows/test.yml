@@ -200,15 +200,24 @@ jobs:
           # GitHub's powershell shell exits with $LASTEXITCODE; clear the
           # expected 3 so a passing assertion does not fail the step.
           $global:LASTEXITCODE = 0
-      - name: Scheduled Task and install dir are gone
+      - name: Scheduled Task is gone after uninstall
         shell: powershell
         run: |
           schtasks /Query /TN AGPatch 2>$null
-          if ($LASTEXITCODE -eq 0) { throw "AGPatch task still exists after uninstall" }
-          if (Test-Path "$env:LOCALAPPDATA\AGPatch") { throw "AGPatch install dir still exists after uninstall" }
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "::error::AGPatch task still exists after uninstall"
+            throw "AGPatch task still exists after uninstall"
+          }
           # schtasks is expected to fail here (task gone); do not fail
           # the step by letting the shell propagate its exit code.
           $global:LASTEXITCODE = 0
+      - name: AGPatch install dir is gone after uninstall
+        shell: powershell
+        run: |
+          if (Test-Path "$env:LOCALAPPDATA\AGPatch") {
+            Write-Host "::error::AGPatch install dir still exists after uninstall"
+            throw "AGPatch install dir still exists after uninstall"
+          }
 
   lint-shell:
     name: shellcheck
