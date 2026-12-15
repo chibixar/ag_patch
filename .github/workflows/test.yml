@@ -209,18 +209,11 @@ jobs:
           schtasks /Query /TN AGPatch 2>$null
           if ($LASTEXITCODE -eq 0) {
             $query = (schtasks /Query /TN AGPatch /FO LIST 2>&1 | Out-String)
-            $state = "unknown"
-            $task = Get-ScheduledTask -TaskName "AGPatch" -ErrorAction SilentlyContinue
-            if ($task) { $state = $task.State }
-            $unregError = ""
-            try {
-              Unregister-ScheduledTask -TaskName "AGPatch" -Confirm:$false -ErrorAction Stop
-            } catch {
-              $unregError = $_.Exception.Message
-            }
-            $delete = (schtasks /Delete /TN AGPatch /F 2>&1 | Out-String)
-            $deleteCode = $LASTEXITCODE
-            $msg = "task still exists (state=$state); unregister=$unregError; delete=[$deleteCode]$delete; query=$query"
+            $delete1 = (schtasks /Delete /TN AGPatch /F 2>&1 | Out-String)
+            $delete1Code = $LASTEXITCODE
+            $delete2 = (schtasks /Delete /TN "\AGPatch" /F 2>&1 | Out-String)
+            $delete2Code = $LASTEXITCODE
+            $msg = "task still exists; query=$query; delete1=[$delete1Code]$delete1; delete2=[$delete2Code]$delete2"
             $msg = $msg -replace '%', '%25' -replace "`r", ''
             $msg = $msg -replace "`n", ' | '
             Write-Host ("::error::" + $msg.Substring(0, [Math]::Min(3500, $msg.Length)))
