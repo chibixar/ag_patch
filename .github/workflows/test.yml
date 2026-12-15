@@ -8,6 +8,13 @@ on:
   push:
   pull_request:
 
+# A superseded commit should not keep a stale macOS job queued: macOS
+# runners are scarce, and an abandoned run can hold the only free slots
+# while the newest commit waits. Cancel the old run when a new one starts.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   python-core:
     name: patch_core.py tests
