@@ -215,10 +215,11 @@ jobs:
         run: |
           schtasks /Query /TN AGPatch 2>$null
           if ($LASTEXITCODE -eq 0) {
-            $query = (schtasks /Query /TN AGPatch /FO LIST 2>&1 | Out-String)
-            $delete1 = (schtasks /Delete /TN AGPatch /F 2>&1 | Out-String)
+            $ErrorActionPreference = "Continue"
+            $query = (cmd /c 'schtasks /Query /TN AGPatch /FO LIST 2>&1' | Out-String)
+            $delete1 = (cmd /c 'schtasks /Delete /TN AGPatch /F 2>&1' | Out-String)
             $delete1Code = $LASTEXITCODE
-            $delete2 = (schtasks /Delete /TN "\AGPatch" /F 2>&1 | Out-String)
+            $delete2 = (cmd /c 'schtasks /Delete /TN "\AGPatch" /F 2>&1' | Out-String)
             $delete2Code = $LASTEXITCODE
             $msg = "task still exists; query=$query; delete1=[$delete1Code]$delete1; delete2=[$delete2Code]$delete2"
             $msg = $msg -replace '%', '%25' -replace "`r", ''
