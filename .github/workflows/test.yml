@@ -19,7 +19,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run test suite
-        run: python3 -m unittest test_patch_core -v
+        run: |
+          set -o pipefail
+          python3 -m unittest test_patch_core -v 2>&1 | tee test-output.log
+      - name: Surface failing tests
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("test-output.log").read_text(errors="replace")
+          match = re.search(r"^(FAIL|ERROR): .*?(?=^={5,}|\Z)", text, re.M | re.S)
+          if match:
+              message = match.group(0).strip()
+          else:
+              tail = "\n".join(text.strip().splitlines()[-20:])
+              message = "test suite failed without a FAIL/ERROR block:\n" + tail
+          message = message.replace("%", "%25").replace("\r", "")
+          message = message.replace("\n", "%0A")[:3500]
+          print("::error::" + message)
+          PY
 
   powershell-core:
     name: ag-patch-core.ps1 tests (pwsh 7+)
@@ -177,12 +197,18 @@ jobs:
             throw "a refused restore overwrote the newer binary"
           }
           Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA "agy")
+          # GitHub's powershell shell exits with $LASTEXITCODE; clear the
+          # expected 3 so a passing assertion does not fail the step.
+          $global:LASTEXITCODE = 0
       - name: Scheduled Task and install dir are gone
         shell: powershell
         run: |
           schtasks /Query /TN AGPatch 2>$null
           if ($LASTEXITCODE -eq 0) { throw "AGPatch task still exists after uninstall" }
           if (Test-Path "$env:LOCALAPPDATA\AGPatch") { throw "AGPatch install dir still exists after uninstall" }
+          # schtasks is expected to fail here (task gone); do not fail
+          # the step by letting the shell propagate its exit code.
+          $global:LASTEXITCODE = 0
 
   lint-shell:
     name: shellcheck
