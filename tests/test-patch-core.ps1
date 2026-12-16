@@ -1,6 +1,6 @@
-# Automated tests for ag-patch-core.ps1.
+# Automated tests for src/ag-patch-core.ps1.
 #
-# Run with:  pwsh -NoProfile -File test-patch-core.ps1
+# Run with:  pwsh -NoProfile -File tests/test-patch-core.ps1
 #
 # No external test framework (e.g. Pester) required - plain assertions,
 # so this runs anywhere pwsh does, including GitHub Actions' hosted
@@ -8,7 +8,8 @@
 
 $ErrorActionPreference = "Stop"
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$CorePath = Join-Path $ScriptDir "ag-patch-core.ps1"
+$RepoRoot = Split-Path -Parent $ScriptDir
+$CorePath = Join-Path (Join-Path $RepoRoot "src") "ag-patch-core.ps1"
 
 $script:TestsRun = 0
 $script:TestsFailed = 0

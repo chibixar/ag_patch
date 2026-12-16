@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Automated tests for patch_core.py.
+Automated tests for src/patch_core.py.
 
-Run with:  python3 -m unittest test_patch_core -v
-or simply: python3 test_patch_core.py
+Run with:  python3 -m unittest discover -s tests -v
+or simply: python3 tests/test_patch_core.py
 
 These codify every scenario that was manually verified during
 development (fresh patch, idempotency, update/backup-freshness,
@@ -24,7 +24,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO_ROOT, "src"))
 import patch_core  # noqa: E402
 
 
@@ -355,9 +356,9 @@ class TestCandidateIteration(TempDirCase):
 
         self.assertEqual(list(patch_core.iter_candidate_files(self.tmp)),
                          [os.path.realpath(path)])
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         proc = subprocess.run(
-            [sys.executable, os.path.join(repo, "patch_core.py"), self.tmp],
+            [sys.executable, os.path.join(repo, "src", "patch_core.py"), self.tmp],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -478,7 +479,7 @@ class TestCandidateIteration(TempDirCase):
                      "install.sh integration tests use the Linux/systemd path on purpose")
 class TestInstallLateDiscovery(TempDirCase):
     def test_install_with_nothing_then_created_later_is_patched(self):
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         home = os.path.join(self.tmp, "home")
         os.makedirs(home)
 
@@ -526,7 +527,7 @@ class TestInstallLateDiscovery(TempDirCase):
         self.assertIn(patch_core.REPLACEMENT, read_bytes(late_bin))
 
     def test_pause_and_resume_control_background_runs(self):
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         home = os.path.join(self.tmp, "home")
         os.makedirs(home)
 
@@ -584,7 +585,7 @@ class TestInstallLateDiscovery(TempDirCase):
                      "uninstall.sh integration test uses the Linux path on purpose")
 class TestUninstallRestoreExit(TempDirCase):
     def _run_uninstall(self, runner_body):
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         home = os.path.join(self.tmp, "home")
         bin_dir = os.path.join(home, ".local", "bin")
         os.makedirs(bin_dir)
@@ -1124,7 +1125,7 @@ class TestInstallHardening(TempDirCase):
         return home, env
 
     def _install(self, env, cwd=None):
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         return subprocess.run(
             ["bash", os.path.join(repo, "install.sh")],
             env=env, cwd=cwd, stdout=subprocess.PIPE,
@@ -1237,10 +1238,10 @@ class TestInstallHardening(TempDirCase):
         install = self._install(env)
         self.assertEqual(install.returncode, 0, install.stdout.decode("utf-8", "replace"))
 
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         with open(os.path.join(home, ".config", "systemd", "user", "ag-patch.path")) as fh:
             generated = fh.read()
-        with open(os.path.join(repo, "ag-patch.path")) as fh:
+        with open(os.path.join(repo, "systemd", "ag-patch.path")) as fh:
             standalone = fh.read()
         self.assertEqual(generated, standalone)
 
@@ -1335,7 +1336,7 @@ class TestDarwinLaunchAgent(TempDirCase):
         env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
         env["AG_DIRS"] = custom + os.pathsep + install_dir
 
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         install = subprocess.run(
             ["bash", os.path.join(repo, "install.sh")],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
@@ -1370,7 +1371,7 @@ class TestDarwinLaunchAgent(TempDirCase):
         env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
         env["AG_DIRS"] = alias
 
-        repo = os.path.dirname(os.path.abspath(__file__))
+        repo = REPO_ROOT
         install = subprocess.run(
             ["bash", os.path.join(repo, "install.sh")],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,

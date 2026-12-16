@@ -9,11 +9,12 @@ re-patch mechanism so vendor updates are picked up automatically.
 
 Relevant entry points:
 
-- `patch_core.py` - POSIX core patcher
-- `ag-patch-core.ps1` - Windows core patcher
+- `src/patch_core.py` - POSIX core patcher
+- `src/ag-patch-core.ps1` - Windows core patcher
 - `install.sh` / `install.ps1` - self-contained installers
 - `uninstall.sh` / `uninstall.ps1` - service removal and optional restore
-- `test_patch_core.py` / `test-patch-core.ps1` - test suites
+- `tests/test_patch_core.py` / `tests/test-patch-core.ps1` - test suites
+- `systemd/` - reference systemd user units
 - `.github/workflows/test.yml` - CI across Linux, macOS, and Windows
 
 ## Hard constraints
@@ -21,16 +22,16 @@ Relevant entry points:
 - Keep the patch scoped to the `ineligible` -> `inexigible` byte rewrite.
   Never add networking, proxy, DNS, telemetry, or licensing changes.
 - Use only the standard library. Do not add runtime or test dependencies.
-- `install.ps1`, `uninstall.ps1`, `ag-patch-core.ps1`, and
-  `test-patch-core.ps1` must stay pure ASCII. Windows PowerShell 5.1
+- `install.ps1`, `uninstall.ps1`, `src/ag-patch-core.ps1`, and
+  `tests/test-patch-core.ps1` must stay pure ASCII. Windows PowerShell 5.1
   decodes BOM-less files with the system ANSI code page; one non-ASCII
   byte can silently break parsing. Use a plain `-`, never an em dash.
-- `install.sh` embeds a byte-identical copy of `patch_core.py`.
-  `install.ps1` embeds a copy of `ag-patch-core.ps1` (without the final
+- `install.sh` embeds a byte-identical copy of `src/patch_core.py`.
+  `install.ps1` embeds a copy of `src/ag-patch-core.ps1` (without the final
   newline). Any edit to a standalone core must be synced into its
   embedded copy in the same change.
 - Keep the version string identical in all four places:
-  `patch_core.py`, `install.sh`, `ag-patch-core.ps1`, and `install.ps1`.
+  `src/patch_core.py`, `install.sh`, `src/ag-patch-core.ps1`, and `install.ps1`.
 - Treat the current working tree as the source of truth. Do not revert,
   reset, or discard existing changes. Do not commit or push unless the
   user explicitly asks.
@@ -40,25 +41,25 @@ Relevant entry points:
 Run these from the repository root:
 
 ```bash
-python3 -m unittest test_patch_core -v
-python3 -m py_compile patch_core.py
+python3 -m unittest discover -s tests -v
+python3 -m py_compile src/patch_core.py
 bash -n install.sh uninstall.sh
 shellcheck install.sh uninstall.sh
-pwsh -NoProfile -File test-patch-core.ps1
+pwsh -NoProfile -File tests/test-patch-core.ps1
 ```
 
 Notes:
 
 - `pwsh` may not be installed locally. PowerShell coverage still runs in
   CI under both PowerShell 7+ and Windows PowerShell 5.1.
-- The install integration tests in `test_patch_core.py` run only on
+- The install integration tests in `tests/test_patch_core.py` run only on
   Linux by design.
 - CI also runs the embedded-copy equality checks, the standalone
   systemd-unit sync check, and the four-way version consistency check in
   `.github/workflows/test.yml`. Run those checks after touching either
   embedded copy or the committed units.
-- CI byte-scans `install.ps1`, `uninstall.ps1`, `ag-patch-core.ps1`, and
-  `test-patch-core.ps1` for non-ASCII bytes.
+- CI byte-scans `install.ps1`, `uninstall.ps1`, `src/ag-patch-core.ps1`, and
+  `tests/test-patch-core.ps1` for non-ASCII bytes.
 
 ## Core behavior invariants
 
@@ -109,7 +110,7 @@ Notes:
   the install dir cannot bypass the exclusion. The generated systemd
   `.path` unit must apply the same exclusion and must be built from the
   resolved roots (defaults plus `AG_DIRS`), not a hardcoded list; its
-  default output must match the committed `ag-patch.path`. Windows must
+  default output must match the committed `systemd/ag-patch.path`. Windows must
   disable/stop the scheduled task before restoring; `uninstall.sh` must
   stop a running
   `ag-patch.service` before restoring (disabling the path/timer does not

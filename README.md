@@ -328,8 +328,8 @@ the generated runner, status, the macOS App Management/EPERM message,
 and the exact `codesign`/`xattr` call sequencing for `--resign`:
 
 ```bash
-python3 -m unittest test_patch_core -v     # patch_core.py (Linux/macOS)
-pwsh -NoProfile -File test-patch-core.ps1  # ag-patch-core.ps1 (Windows)
+python3 -m unittest discover -s tests -v       # src/patch_core.py (Linux/macOS)
+pwsh -NoProfile -File tests/test-patch-core.ps1  # src/ag-patch-core.ps1 (Windows)
 ```
 
 Neither needs anything beyond Python 3.7+/PowerShell 7+ — no test
@@ -352,8 +352,8 @@ stubbed platform commands.
   rejecting the request itself, this patch changes nothing for you —
   see "What this does and does not fix" above.
 - **It writes to another vendor's binaries and re-signs them (macOS)
-  or stops their processes to do so (Windows).** Read `patch_core.py`
-  / `ag-patch-core.ps1` before running them — they're short and
+  or stops their processes to do so (Windows).** Read `src/patch_core.py`
+  / `src/ag-patch-core.ps1` before running them — they're short and
   straightforward on purpose, specifically so this is easy to verify.
 - **It re-applies itself automatically.** That's the point, but it
   also means a background component keeps running indefinitely until
@@ -365,7 +365,7 @@ stubbed platform commands.
 
 ag's language server reads a field named `ineligible` out of
 the server's response to decide whether to show an "ineligible"
-state. `patch_core.py` (Linux/macOS) / `ag-patch-core.ps1` (Windows)
+state. `src/patch_core.py` (Linux/macOS) / `src/ag-patch-core.ps1` (Windows)
 rewrite every literal occurrence of that ASCII string to `inexigible`
 — same length, so no other byte in the file moves. The client then
 never recognizes the field it was gating on. That's the entire
@@ -375,18 +375,19 @@ ever makes a network request of its own.
 ## Files in this repo
 
 - `install.sh` / `install.ps1` — one-command installers; fully
-  self-contained (each embeds its own copy of the core patcher below,
-  so neither depends on any other file in this repo being present).
-- `patch_core.py` / `ag-patch-core.ps1` — the standalone core patchers,
-  kept in sync with the copies embedded above (checked in CI).
-- `test_patch_core.py` / `test-patch-core.ps1` — their test suites.
+  self-contained (each embeds its own copy of the core patcher in
+  `src/`, so neither depends on any other file in this repo being present).
 - `uninstall.sh` / `uninstall.ps1` — remove the background
   service/task, optionally reverting the patch with `--restore`/`-Restore`.
-- `ag-patch.service`, `ag-patch.path`, `ag-patch.timer` — the three
-  systemd user units, kept at the repo root for readability. The service
+- `src/patch_core.py` / `src/ag-patch-core.ps1` — the standalone core
+  patchers, kept in sync with the copies embedded above (checked in CI).
+- `tests/test_patch_core.py` / `tests/test-patch-core.ps1` — their test
+  suites.
+- `systemd/ag-patch.service`, `systemd/ag-patch.path`,
+  `systemd/ag-patch.timer` — reference systemd user units. The service
   and timer are embedded in `install.sh`; the `.path` unit is generated
   from the resolved roots (defaults plus `AG_DIRS`), and its default
-  output matches the committed `ag-patch.path` (checked in CI/tests).
+  output matches the committed `systemd/ag-patch.path` (checked in CI/tests).
 - `.github/workflows/test.yml` — CI across Linux, macOS and Windows.
 - `AGENTS.md` — contributor/agent instructions: scope, embedding rules,
   verification commands, and style constraints.

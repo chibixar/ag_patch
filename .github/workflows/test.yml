@@ -28,7 +28,7 @@ jobs:
       - name: Run test suite
         run: |
           set -o pipefail
-          python3 -m unittest test_patch_core -v 2>&1 | tee test-output.log
+          python3 -m unittest discover -s tests -v 2>&1 | tee test-output.log
       - name: Surface failing tests
         if: failure()
         run: |
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run test suite
         shell: pwsh
-        run: ./test-patch-core.ps1
+        run: ./tests/test-patch-core.ps1
 
   windows-powershell-51:
     # shell: pwsh above always runs PowerShell 7+, even on windows-latest.
@@ -81,7 +81,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run test suite under the real default Windows shell
         shell: powershell
-        run: .\test-patch-core.ps1
+        run: .\tests\test-patch-core.ps1
 
   ascii-purity:
     # install.ps1/uninstall.ps1/ag-patch-core.ps1 must stay pure ASCII:
@@ -98,7 +98,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import sys
-          files = ["install.ps1", "uninstall.ps1", "ag-patch-core.ps1", "test-patch-core.ps1"]
+          files = ["install.ps1", "uninstall.ps1", "src/ag-patch-core.ps1", "tests/test-patch-core.ps1"]
           failed = False
           for f in files:
               data = open(f, "rb").read()
@@ -271,7 +271,7 @@ jobs:
       - name: Parse install.ps1 / uninstall.ps1 / ag-patch-core.ps1 / test-patch-core.ps1
         shell: pwsh
         run: |
-          $files = @("install.ps1", "uninstall.ps1", "ag-patch-core.ps1", "test-patch-core.ps1")
+          $files = @("install.ps1", "uninstall.ps1", "src/ag-patch-core.ps1", "tests/test-patch-core.ps1")
           $failed = $false
           foreach ($f in $files) {
             $errors = $null
@@ -305,9 +305,9 @@ jobs:
           start = content.index(start_marker) + len(start_marker)
           end = content.index(end_marker, start)
           embedded = content[start:end]
-          standalone = open('patch_core.py').read()
+          standalone = open('src/patch_core.py').read()
           assert embedded == standalone, "install.sh's embedded patch_core.py has drifted from the standalone file"
-          print("OK: embedded copy matches patch_core.py")
+          print("OK: embedded copy matches src/patch_core.py")
           PY
       - name: standalone systemd units match what install.sh generates
         run: |
@@ -324,7 +324,7 @@ jobs:
               start = content.index(start_marker) + len(start_marker)
               end = content.index(end_marker, start)
               embedded = content[start:end]
-              standalone = open('ag-patch.%s' % unit).read()
+              standalone = open('systemd/ag-patch.%s' % unit).read()
               assert embedded == standalone, (
                   "ag-patch.%s has drifted from install.sh's generated unit" % unit)
               print("OK: ag-patch.%s matches install.sh" % unit)
@@ -338,9 +338,9 @@ jobs:
           start = content.index(start_marker) + len(start_marker)
           end = content.index(end_marker, start)
           embedded = content[start:end]
-          standalone = open('ag-patch-core.ps1').read().rstrip('\n')
+          standalone = open('src/ag-patch-core.ps1').read().rstrip('\n')
           assert embedded == standalone, "install.ps1's embedded ag-patch-core.ps1 has drifted from the standalone file"
-          print("OK: embedded copy matches ag-patch-core.ps1")
+          print("OK: embedded copy matches src/ag-patch-core.ps1")
           PY
       - name: version strings agree across standalone and embedded files
         run: |
@@ -351,9 +351,9 @@ jobs:
           ps_re = re.compile(r'^\$AgPatchVersion = "([^"]+)"', re.MULTILINE)
           versions = set()
           for path, pattern in (
-              ('patch_core.py', py_re),
+              ('src/patch_core.py', py_re),
               ('install.sh', py_re),
-              ('ag-patch-core.ps1', ps_re),
+              ('src/ag-patch-core.ps1', ps_re),
               ('install.ps1', ps_re),
           ):
               found = pattern.findall(open(path).read())
